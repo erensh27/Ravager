@@ -230,6 +230,16 @@ static void tm_rescale(double node_fraction) {
     if (hard_time > max_time) hard_time = max_time;
 }
 
+static void tm_update_best(Move best) {
+    if (best == tm_prev_best) tm_stability++;
+    else {
+        tm_stability = 0;
+        tm_forced = 1.0;  /* The earlier forced-move test concerned another move. */
+        tm_rescale(-1);
+    }
+    tm_prev_best = best;
+}
+
 /* Called by the main thread inside the search. */
 static inline bool should_stop(ThreadData *t) {
     if (atomic_load_explicit(&stop_flag, memory_order_relaxed)) return true;
@@ -752,6 +762,21 @@ static inline Move validated(const Board *b, Move m) {
 /* ------------------------------------------------------------------ */
 /* Quiescence search. */
 
+/* Catch immobile king-and-pawn endings before stand-pat or a cached bound.
+ * Most positions are rejected without generating any moves. */
+static bool horizon_stalemate(Board *b) {
+    int us = b->side;
+    Bitboard pawns = b->pieces[us][PAWN];
+    if (b->checkers || (b->occupancy[us] & ~(pawns | b->pieces[us][KING]))) return false;
+    Bitboard pushes = us == WHITE ? pawns << 8 : pawns >> 8;
+    if (pushes & ~b->occ_all) return false;
+    MoveList moves;
+    generate_moves(b, &moves);
+    for (int i = 0; i < moves.count; i++)
+        if (move_is_legal(b, moves.moves[i])) return false;
+    return true;
+}
+
 static int qsearch(ThreadData *t, Stack *ss, int alpha, int beta, bool pv_node) {
     Board *b = &t->board;
     int ply = ss->ply;
@@ -760,6 +785,7 @@ static int qsearch(ThreadData *t, Stack *ss, int alpha, int beta, bool pv_node) 
     if (ply > t->seldepth) t->seldepth = ply;
     if (is_draw(t, ss)) return draw_score(t);
     bool in_check = b->checkers != 0;
+    if (horizon_stalemate(b)) return 0;
     if (ply >= MAX_PLY - 1) return in_check ? 0 : adjust_eval(t, raw_eval(t), correction(t, ss));
     alpha = alpha > mated_in(ply) ? alpha : mated_in(ply);
     beta = beta < mate_in(ply + 1) ? beta : mate_in(ply + 1);
@@ -1192,7 +1218,9 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
                 bool shallower = score < best_score + new_depth;
                 new_depth += deeper - shallower;
                 ss->reduction = 1024 * (1 + shallower - deeper);
-                if (new_depth - 1 > reduced && score < TB_WIN_BOUND)
+                /* A decisive reduced scout still needs the same depth
+                 * verification as an ordinary alpha-raising result. */
+                if (new_depth - 1 > reduced)
                     score = -negamax(t, ss + 1, -alpha - 1, -alpha, new_depth - 1, !cut_node, false);
                 ss->reduction = 1024;
                 if (quiet && (score <= alpha || score >= beta))
@@ -1253,7 +1281,9 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
     if (!root && bound == BOUND_UPPER && moves_made > 2)
         ss->ttpv |= (ss - 1)->ttpv;
 
-    if (excluded == NO_MOVE && !(root && t->root_skip_count > 0)) {
+    /* A restricted root does not establish an upper/exact bound for the
+     * unrestricted position, nor an evaluation correction for it. */
+    if (excluded == NO_MOVE && !(root && (t->root_skip_count > 0 || limits.searchmoves_count > 0))) {
         if (raw != SCORE_NONE) {
             int fresh = adjust_eval(t, raw, correction(t, ss));
             if (!in_check && !is_decisive(best_score) &&
@@ -1412,6 +1442,8 @@ static void iterative_deepening(ThreadData *t) {
         if (t->id != 0) continue;
 
         Move best = t->best_pv_len ? t->best_pv[0] : NO_MOVE;
+        if (time_managed && depth > 4) tm_update_best(best);
+        else tm_prev_best = best;
         /* A best move that beats every alternative by a wide margin needs less time. */
         if (time_managed && tm_forced == 1.0 && depth >= 8 && best != NO_MOVE && !is_decisive(score)) {
             int margin = depth >= 12 ? 170 : 400;
@@ -1426,7 +1458,6 @@ static void iterative_deepening(ThreadData *t) {
             if (v < r_beta) tm_forced = depth >= 12 ? 0.627 : 0.386;
         }
         if (time_managed && depth > 4) {
-            tm_stability = best == tm_prev_best ? tm_stability + 1 : 0;
             double frac = -1;
             if (depth > 8 && best != NO_MOVE) {
                 uint64_t n = atomic_load_explicit(&t->nodes, memory_order_relaxed);
@@ -1434,7 +1465,6 @@ static void iterative_deepening(ThreadData *t) {
             }
             tm_rescale(frac);
         }
-        tm_prev_best = best;
 
         if (limits.mate > 0 && score >= MATE_BOUND && (MATE_SCORE - score + 1) / 2 <= limits.mate) break;
         if (time_managed && depth > 10 && abs(score) >= MATE_BOUND) {

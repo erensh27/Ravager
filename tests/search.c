@@ -8,12 +8,13 @@ static ThreadData *position(const char *fen) {
     Board b;
     assert(parse_fen(&b, fen));
     ThreadData *t = threads[0];
-    reset_thread(t, &b, NULL, 0);
     limits = (SearchLimits){.infinite = true};
+    reset_thread(t, &b, NULL, 0);
     setup_time(&b);
     atomic_store(&stop_flag, false);
     clear_thread(t);
     tt_clear();
+    nnue_prepare_search(&t->board);
     compute_threats(&t->board, &t->stack[STACK_OFFSET]);
     return t;
 }
@@ -167,6 +168,98 @@ static void test_qsearch(void) {
     ss = &t->stack[STACK_OFFSET];
     assert(negamax(t, ss, -INFINITY_SCORE, INFINITY_SCORE, 2, false, true) >= MATE_BOUND);
     assert(t->corr_pawn[t->board.pawn_key % CORR_SIZE][WHITE] == 0);
+}
+
+static void test_horizon_stalemate(void) {
+    const char *fens[] = {
+        "7k/5K2/6Q1/8/8/8/8/8 b - - 0 1",
+        "7k/5K2/6Q1/8/8/p7/P7/8 b - - 0 1",
+        "8/7p/7P/8/8/1q6/2k5/K7 w - - 0 1",
+    };
+    for (size_t i = 0; i < sizeof fens / sizeof fens[0]; i++)
+        for (int cached = 0; cached < 2; cached++) {
+            ThreadData *t = position(fens[i]);
+            Stack *ss = &t->stack[STACK_OFFSET];
+            Move legal[MAX_MOVES];
+            assert(!t->board.checkers && legal_moves(&t->board, legal) == 0);
+            if (cached)
+                tt_store(t->board.hash, 0, NO_MOVE, -900, -900, BOUND_EXACT, 0, false);
+            assert(qsearch(t, ss, -1001, -1000, false) == 0);
+            assert(qsearch(t, ss, -INFINITY_SCORE, INFINITY_SCORE, true) == 0);
+        }
+
+    /* A blocked pawn can still capture; lack of pushes is not stalemate. */
+    ThreadData *t = position("7k/5K2/6Q1/8/8/p7/PB6/8 b - - 0 1");
+    Move capture = parse_move(&t->board, "a3b2");
+    assert(capture != NO_MOVE && move_is_legal(&t->board, capture));
+    assert(!horizon_stalemate(&t->board));
+    t = position("7k/8/5K2/8/6Q1/8/8/8 b - - 0 1");
+    assert(!horizon_stalemate(&t->board));  /* h8-h7 remains legal. */
+    t = position("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1");
+    assert(!horizon_stalemate(&t->board));  /* Mate is not stalemate. */
+
+    /* A capture can remove the opponent's last mobile piece at the horizon. */
+    t = position("7k/5K2/6p1/6Q1/8/8/8/8 w - - 0 1");
+    Stack *ss = &t->stack[STACK_OFFSET];
+    capture = parse_move(&t->board, "g5g6");
+    assert(capture != NO_MOVE && move_is_legal(&t->board, capture));
+    do_move(t, ss, capture, true);
+    assert(qsearch(t, ss + 1, -INFINITY_SCORE, INFINITY_SCORE, true) == 0);
+    undo_move(t, capture);
+}
+
+static void test_restricted_tt(void) {
+    ThreadData *t = position(STARTPOS_FEN);
+    Board b = t->board;
+    Move unrestricted = parse_move(&b, "e2e4");
+    SearchLimits lim = {.depth = 2, .searchmoves_count = 1};
+    lim.searchmoves[0] = parse_move(&b, "d2d4");
+    tt_store(b.hash, 0, unrestricted, 777, 0, BOUND_EXACT, 20, true);
+    SearchResult result;
+    search_run(&b, NULL, 0, &lim, &result);
+    assert(result.best == lim.searchmoves[0]);
+    TTHit hit;
+    assert(tt_probe(b.hash, 0, 0, &hit));
+    assert(hit.score == 777 && hit.depth == 20 && hit.move == unrestricted);
+}
+
+static void test_reduced_mate_verification(void) {
+    ThreadData *t = position(STARTPOS_FEN);
+    Stack *ss = &t->stack[STACK_OFFSET];
+    t->root_move_count = 3;
+    t->root_moves[0] = parse_move(&t->board, "a2a3");
+    t->root_moves[1] = parse_move(&t->board, "a2a4");
+    t->root_moves[2] = parse_move(&t->board, "h2h4");
+    t->root_depth = 6;
+    tt_store(t->board.hash, 0, t->root_moves[0], SCORE_NONE, 0, BOUND_NONE, 6, true);
+    Board child = t->board;
+    make_move(&child, t->root_moves[2]);
+    /* A shallow exact entry may satisfy the reduced scout, but must not
+     * become a deeper root bound without the required verification. */
+    tt_store(child.hash, 1, NO_MOVE, -MATE_SCORE + 20, 0, BOUND_EXACT, 0, false);
+    int saved_reduction = lmr_table[6][3];
+    lmr_table[6][3] = 8 * 1024;  /* Exercise the horizon scout deterministically. */
+    int score = negamax(t, ss, -1000, 1000, 6, false, true);
+    lmr_table[6][3] = saved_reduction;
+    assert(!is_decisive(score));
+}
+
+static void test_forced_time_budget(void) {
+    ThreadData *t = position(STARTPOS_FEN);
+    limits = (SearchLimits){.time = {60000, 60000}};
+    setup_time(&t->board);
+    Move old_best = parse_move(&t->board, "e2e4");
+    Move new_best = parse_move(&t->board, "d2d4");
+    tm_update_best(old_best);
+    tm_forced = 0.386;
+    tm_update_best(old_best);
+    assert(tm_forced == 0.386 && tm_stability == 1);
+    tm_rescale(-1);
+    double discounted_hard_time = hard_time;
+    tm_update_best(new_best);
+    assert(tm_forced == 1.0 && tm_stability == 0);
+    assert(hard_time > discounted_hard_time);
+    assert(opt_time >= base_opt);
 }
 
 static void test_upcoming(void) {
@@ -348,6 +441,10 @@ int main(void) {
     test_draws();
     test_tt();
     test_qsearch();
+    test_horizon_stalemate();
+    test_restricted_tt();
+    test_reduced_mate_verification();
+    test_forced_time_budget();
     test_upcoming();
     test_see();
     test_voting();
@@ -355,6 +452,10 @@ int main(void) {
     test_multipv();
     test_sliders();
     test_board();
+    assert(nnue_load_embedded());
+    test_horizon_stalemate();
+    test_restricted_tt();
+    test_reduced_mate_verification();
     puts("Search, TT, SEE, evasion and perft regressions passed");
     return 0;
 }
