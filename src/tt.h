@@ -23,6 +23,7 @@ void tt_new_search(void);
 bool tt_probe(uint64_t hash, int ply, int rule50, TTHit *hit);
 void tt_store(uint64_t hash, int ply, Move move, int score, int eval,
               int bound, int depth, bool pv);
+void tt_penalize(uint64_t hash, int penalty);
 int  tt_hashfull(void);
 Move tt_probe_move(uint64_t hash);
 void tt_prefetch(uint64_t hash);

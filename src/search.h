@@ -39,5 +39,6 @@ void search_ponderhit(void);
 
 extern int  search_verbose;           /* 0 silences all search output */
 extern int  move_overhead_ms;
+extern bool uci_ponder;
 
 #endif

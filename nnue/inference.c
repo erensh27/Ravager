@@ -424,6 +424,8 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
         }
         for (Bitboard l = affected; l; l &= l - 1) {
             int s = __builtin_ctzll(l), ap = b->piece_on[s];
+            /* Pawns and knights on unchanged squares have occupancy-independent attacks. */
+            if (!(changed & (1ULL << s)) && ap != EMPTY_SQUARE && ap % 6 < BISHOP) continue;
             f->attf[s] = (ap == EMPTY_SQUARE || ap % 6 == KING) ? 0 : attacks(ap, s, b->occ_all);
         }
     } else {

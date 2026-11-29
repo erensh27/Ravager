@@ -10,9 +10,12 @@ static ThreadData *position(const char *fen) {
     ThreadData *t = threads[0];
     reset_thread(t, &b, NULL, 0);
     limits = (SearchLimits){.infinite = true};
+    uci_ponder = false;
+    tm_prev_score = SCORE_NONE;
     setup_time(&b);
     atomic_store(&stop_flag, false);
     clear_thread(t);
+    memset(&shared_corr, 0, sizeof shared_corr);
     tt_clear();
     compute_threats(&t->board, &t->stack[STACK_OFFSET]);
     return t;
@@ -149,6 +152,17 @@ static void test_tt(void) {
     assert(tt_probe(hash, 0, 60, &hit) && hit.score == EVAL_LIMIT);
     tt_store(hash, 0, NO_MOVE, -TB_WIN_SCORE + 50, 0, BOUND_EXACT, 12, false);
     assert(tt_probe(hash, 0, 60, &hit) && hit.score == -EVAL_LIMIT);
+
+    /* 21-bit key rejects collisions sharing the same low 16 bits and bucket,
+     * and tt_penalize decrements depth without underflow. */
+    tt_clear();
+    tt_store(hash, 0, NO_MOVE, 77, 15, BOUND_LOWER, 12, false);
+    assert(tt_probe(hash, 0, 0, &hit) && hit.depth == 12);
+    assert(!tt_probe(hash ^ (1ULL << 18), 0, 0, &hit));
+    tt_penalize(hash, 2);
+    assert(tt_probe(hash, 0, 0, &hit) && hit.depth == 10 && hit.score == 77);
+    tt_penalize(hash, 50);
+    assert(!tt_probe(hash, 0, 0, &hit));
 }
 
 static void test_qsearch(void) {
@@ -166,7 +180,8 @@ static void test_qsearch(void) {
     t = position("7k/8/5KQ1/8/8/8/8/8 w - - 0 1");
     ss = &t->stack[STACK_OFFSET];
     assert(negamax(t, ss, -INFINITY_SCORE, INFINITY_SCORE, 2, false, true) >= MATE_BOUND);
-    assert(t->corr_pawn[t->board.pawn_key % CORR_SIZE][WHITE] == 0);
+    assert(corr_load(&shared_corr.pawn[0][t->board.pawn_key % CORR_SIZE][WHITE]) == 0);
+    assert(corr_load(&shared_corr.pawn[1][t->board.pawn_key % CORR_SIZE][WHITE]) == 0);
 }
 
 static void test_upcoming(void) {
@@ -337,6 +352,98 @@ static void test_board(void) {
     }
 }
 
+static void test_fast_checks(void) {
+    const char *fens[] = {
+        STARTPOS_FEN,
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        "4k3/8/8/3pP3/8/8/4R3/4K3 w - d6 0 1",
+        "r3k2r/8/8/4B3/8/8/4R3/4K3 w kq - 0 1"
+    };
+    for (size_t f = 0; f < sizeof fens / sizeof fens[0]; f++) {
+        Board b;
+        assert(parse_fen(&b, fens[f]));
+        CheckInfo ci;
+        compute_check_info(&b, &ci);
+        MoveList ml;
+        generate_moves(&b, &ml);
+        for (int i = 0; i < ml.count; i++) {
+            Move m = ml.moves[i];
+            if (!move_is_legal(&b, m)) continue;
+            assert(fast_gives_check(&b, &ci, m) == move_gives_check(&b, m));
+        }
+    }
+}
+
+static void test_corrhist_and_cont(void) {
+    search_set_threads(2);
+    ThreadData *t0 = position(STARTPOS_FEN);
+    ThreadData *t1 = threads[1];
+    reset_thread(t1, &t0->board, NULL, 0);
+    Stack *s0 = &t0->stack[STACK_OFFSET + 6];
+    Stack *s1 = &t1->stack[STACK_OFFSET + 6];
+    for (int k = 1; k <= 6; k++) {
+        int piece = (k & 1 ? BLACK : WHITE) * 6 + KNIGHT;
+        int to = 16 + k;
+        (s0 - k)->move = encode_move(1, to, FLAG_NORMAL, 0);
+        (s0 - k)->piece = piece;
+        (s0 - k)->to = to;
+        (s0 - k)->cont = &t0->cont[0][0][piece][to];
+        *(s1 - k) = *(s0 - k);
+    }
+    s0->ply = s1->ply = 7;
+    /* Asymmetric cont_corr_key: swapping (ss-1) and (ss-2) changes the key. */
+    uint64_t k_ab = cont_corr_key(s0, 2);
+    Stack swap_buf = *(s0 - 1);
+    *(s0 - 1) = *(s0 - 2);
+    *(s0 - 2) = swap_buf;
+    assert(cont_corr_key(s0, 2) != k_ab);
+    *(s0 - 2) = *(s0 - 1);
+    *(s0 - 1) = swap_buf;
+
+    /* Shared correction updated by worker 1 is immediately read by worker 0. */
+    assert(correction(t0, s0) == 0);
+    update_correction(t1, s1, 6, 100, 120);
+    assert(correction(t0, s0) > 0);
+
+    /* Queen-split separates queenless vs queenful pawn corrections. */
+    Board qless = t0->board;
+    qless.pieces[WHITE][QUEEN] = qless.pieces[BLACK][QUEEN] = 0;
+    t0->board = qless;
+    int corr_without_q = correction(t0, s0);
+    assert(corr_without_q < correction(t1, s1));
+
+    /* Expanded continuation history hits 1/2/3/4/6-ply slots cleanly. */
+    int c4 = sq_of(3, 2);
+    update_cont(s0, WHITE * 6 + BISHOP, c4, 5, true);
+    assert((*((s0 - 3)->cont))[WHITE * 6 + BISHOP][c4] > 0);
+    assert((*((s0 - 6)->cont))[WHITE * 6 + BISHOP][c4] > 0);
+    search_set_threads(1);
+}
+
+static void test_tm_edge_cases(void) {
+    Board b;
+    assert(parse_fen(&b, STARTPOS_FEN));
+    limits = (SearchLimits){ .time = {60000, 60000}, .inc = {1000, 1000} };
+    uci_ponder = false;
+    setup_time(&b);
+    double normal_opt = opt_time;
+
+    uci_ponder = true;
+    setup_time(&b);
+    assert(opt_time > normal_opt * 1.2);
+    uci_ponder = false;
+
+    limits.time[BLACK] = 180000;
+    setup_time(&b);
+    assert(opt_time < normal_opt);
+
+    limits = (SearchLimits){ .time = {500, 500}, .inc = {0, 0}, .movestogo = 1 };
+    setup_time(&b);
+    assert(opt_time >= 1.0 && opt_time <= max_time);
+}
+
 int main(void) {
     board_init_all();
     search_init();
@@ -353,6 +460,9 @@ int main(void) {
     test_voting();
     test_searchmoves();
     test_multipv();
+    test_fast_checks();
+    test_corrhist_and_cont();
+    test_tm_edge_cases();
     test_sliders();
     test_board();
     puts("Search, TT, SEE, evasion and perft regressions passed");

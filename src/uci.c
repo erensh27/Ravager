@@ -263,6 +263,8 @@ static void handle_setoption(const char *line) {
         tt_clear();
     } else if (!strcasecmp(name, "UCI_Chess960")) {
         uci_chess960 = on;
+    } else if (!strcasecmp(name, "Ponder")) {
+        uci_ponder = on;
     } else if (!strcasecmp(name, "MoveOverhead") || !strcasecmp(name, "Move Overhead")) {
         int mo = atoi(value);
         move_overhead_ms = mo < 0 ? 0 : mo > 5000 ? 5000 : mo;
