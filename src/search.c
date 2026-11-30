@@ -1019,10 +1019,17 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
             ss->reduction = 0;
             do_null(t, ss);
             (ss + 1)->ply = ply + 1;
-            int null_score = -negamax(t, ss + 1, -beta, -beta + 1, nm_depth, false, false);
+            int nm_bound = (tt_hit && hit.score != SCORE_NONE && beta > hit.score && hit.bound == BOUND_LOWER &&
+                            depth - 2 <= hit.depth) ? hit.score : beta;
+            int null_score = -negamax(t, ss + 1, -nm_bound, -nm_bound + 1, nm_depth, false, false);
             unmake_null_move(b);
             if (stopped()) return 0;
-            if (null_score >= beta) {
+            if (nm_bound < beta && null_score >= nm_bound && null_score < beta && !is_decisive(null_score)) {
+                t->nmp_banned[b->side] = true;
+                int verify = negamax(t, ss, beta - 1, beta, depth / 2, false, false);
+                t->nmp_banned[b->side] = false;
+                if (verify >= beta) return verify;
+            } else if (null_score >= beta) {
                 if (depth < 12 && !is_decisive(beta))
                     return is_decisive(null_score) ? beta : null_score;
                 t->nmp_banned[b->side] = true;
