@@ -53,7 +53,7 @@ enum {
     DEXT_MARGIN = 13, TEXT_MARGIN = 201,
     PROBCUT_MARGIN = 176, PROBCUT_IMPROVING = 78, PROBCUT_EVAL_DIV = 289,
     PROBCUT_SEE_SCALE = 266, PROBCUT_ADA_OFFSET = 50, PROBCUT_ADA_DIV = 300,
-    HIST_LMR_DIV = 17017, QS_SEE_BOUND = -141, MAIN_SEE_BOUND = -93,
+    HIST_LMR_DIV = 17017, QS_SEE_BOUND = -141, QS_SEE_HIST_DIV = 48, LATERALITY_BASE = 96, LATERALITY_MUL = 32, MAIN_SEE_BOUND = -93,
     DEEPER_BASE = 32, DEEPER_MUL = 8, SHALLOWER_MARGIN = 16,
     HIST_PRUNE_MARGIN = -3186, QS_FUTILITY = 350,
     LMR_KILLER = 775, LMR_NON_PV = 987, LMR_TTPV = 1289, LMR_TTPV_FAIL_LOW = 1136,
@@ -77,6 +77,7 @@ static const HistConf H_PAWN  = {169, 162, 2208, 251, 188, 1281};
 static const HistConf H_TACT  = {104, 328, 1248, 29, 394, 1122};
 
 #define MAX_HISTORY     16383
+#define QS_SEE_OFF      (-100000)   /* picker threshold that never rejects a capture */
 #define CORR_SIZE       16384
 #define CORR_MAX        1024
 #define PAWN_HIST_SIZE  1024
@@ -102,6 +103,7 @@ typedef struct {
     int      ply;
     int      plies_from_null;
     int      cutoffs;          /* fail-highs among this ply's siblings so far */
+    int      laterality;       /* accumulated sideways distance from the main line */
     bool     ttpv, tactical;
     Bitboard threats, threat_pawn, threat_minor, threat_rook;
 } Stack;
@@ -730,6 +732,7 @@ static inline void do_null(ThreadData *t, Stack *ss) {
     ss->to = 0;
     ss->tactical = false;
     ss->cont = NULL;
+    ss->laterality = 0;
     nnue_push_null(b);
     make_null_move(b);
     tt_prefetch(b->hash);
@@ -815,11 +818,18 @@ static int qsearch(ThreadData *t, Stack *ss, int alpha, int beta, bool pv_node) 
     Move best_move = NO_MOVE;
     int futility = stand_pat + QS_FUTILITY;
     Picker p;
-    picker_init(&p, b, tt_move, NO_MOVE, QS_SEE_BOUND, true);
+    /* The exchange check is made per move below, so the picker lets every capture through. */
+    picker_init(&p, b, tt_move, NO_MOVE, QS_SEE_OFF, true);
     Move m;
     while ((m = picker_next(&p, t, ss)) != NO_MOVE) {
         if (!move_is_legal(b, m)) continue;
         bool tactical = move_is_noisy(b, m);
+        if (!in_check) {
+            /* Captures with a good history are allowed to lose a little more material. */
+            int to = move_to(m);
+            int hist = t->tactical[has_bit(ss->threats, to)][captured_type(b, m)][b->piece_on[move_from(m)]][to];
+            if (!see_ge(b, m, QS_SEE_BOUND - hist / QS_SEE_HIST_DIV)) continue;
+        }
         if (best_score > -TB_WIN_BOUND && tactical && !in_check && futility <= alpha &&
             !is_decisive(futility) && move_to(m) != (ss - 1)->to &&
             !see_ge(b, m, 1) && !move_gives_check(b, m)) {
@@ -1051,6 +1061,7 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
         Move m;
         while ((m = picker_next(&p, t, ss)) != NO_MOVE) {
             if (!move_is_legal(b, m)) continue;
+            ss->laterality = root ? 0 : (ss - 1)->laterality;
             do_move(t, ss, m, true);
             (ss + 1)->ply = ply + 1;
             int value = -qsearch(t, ss + 1, -pc_beta, -pc_beta + 1, false);
@@ -1164,6 +1175,10 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
 
         uint64_t nodes_before = atomic_load_explicit(&t->nodes, memory_order_relaxed);
         moves_made++;
+        {
+            int lat_step = 31 - __builtin_clz((unsigned)moves_made) - 1;
+            ss->laterality = (root ? 0 : (ss - 1)->laterality) + (lat_step > 0 ? lat_step : 0);
+        }
         int ext = m == tt_move ? sext : 0;
         if (ext >= 2) ss->dext++;
 
@@ -1177,6 +1192,7 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
             int r;
             if (depth > 2 && moves_made > 1 + root) {
                 r = lmr - (b->checkers != 0) * LMR_CHECK;
+                if (!pv_node) r -= LATERALITY_BASE - LATERALITY_MUL * ss->laterality;
                 ss->reduction = r;
                 r /= 1024;
             } else {
