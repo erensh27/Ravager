@@ -343,8 +343,10 @@ static inline int hist_malus(const HistConf *c, int depth) {
     int v = c->malus_mul * depth + c->malus_off;
     return v < c->malus_max ? v : c->malus_max;
 }
+static int malus_scale = 1024;   /* 1024 = full malus; shrinks for later quiet moves */
+
 static inline int hist_delta(const HistConf *c, int depth, bool good) {
-    return good ? hist_bonus(c, depth) : -hist_malus(c, depth);
+    return good ? hist_bonus(c, depth) : -hist_malus(c, depth) * malus_scale / 1024;
 }
 
 static inline void gravity(int16_t *v, int modulator, int delta, int max) {
@@ -1264,8 +1266,15 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
         if (!move_is_noisy(b, best_move)) {
             ss->killer = best_move;
             int bonus_depth = depth + (!in_check && static_eval <= best_score) + (!root && (ss - 1)->move == NO_MOVE);
-            for (int i = 0; i < n_quiets; i++)
+            int malus_index = 0;
+            for (int i = 0; i < n_quiets; i++) {
+                if (quiets[i] != best_move) {
+                    int denom = 1024 + 45 * malus_index++;
+                    malus_scale = 1024 * 1024 / (denom * denom / 1024);
+                }
                 update_quiet_single(t, ss, quiets[i], bonus_depth, quiets[i] == best_move);
+                malus_scale = 1024;
+            }
         }
         update_tactical(t, ss, tacticals, n_tacticals, best_move, depth);
     }
