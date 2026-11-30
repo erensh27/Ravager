@@ -1158,6 +1158,8 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
         lmr -= abs(corr) * LMR_CORR / 16384;
         lmr += alpha_raises * LMR_ALPHA_RAISE;
         lmr += ((ss + 1)->cutoffs > 2) * LMR_CUTOFFS;
+        if (quiet && moves_made > 0 && eval != SCORE_NONE && !is_decisive(alpha))
+            lmr += 3 * clampi(alpha - eval, -64, 96);
         int lmr_depth = depth - (lmr + LMR_TTPV_DEPTH * ss->ttpv + LMR_DEPTH_OFFSET) / 1024;
         if (lmr_depth < 0) lmr_depth = 0;
 
