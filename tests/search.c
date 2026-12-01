@@ -8,12 +8,13 @@ static ThreadData *position(const char *fen) {
     Board b;
     assert(parse_fen(&b, fen));
     ThreadData *t = threads[0];
-    reset_thread(t, &b, NULL, 0);
     limits = (SearchLimits){.infinite = true};
+    reset_thread(t, &b, NULL, 0);
     setup_time(&b);
     atomic_store(&stop_flag, false);
     clear_thread(t);
     tt_clear();
+    nnue_prepare_search(&t->board);
     compute_threats(&t->board, &t->stack[STACK_OFFSET]);
     return t;
 }
@@ -36,6 +37,7 @@ static void test_picker(void) {
     Picker p;
     picker_init(&p, &t->board, first, NO_MOVE, 10000, true);
     p.skip_quiets = true;  /* Neither this nor SEE may discard an evasion. */
+    p.history_see = true;
     Move m;
     while ((m = picker_next(&p, t, ss)) != NO_MOVE) {
         assert(expected[m]);
@@ -104,6 +106,99 @@ static void test_history_context(void) {
     ss->ply = 6;
     assert(qsearch(t, ss, mate_in(6), MATE_SCORE, false) == mate_in(6));
     assert(atomic_load(&t->nodes) == 0);
+}
+
+static void test_selectivity_state(void) {
+    ThreadData *t = position(STARTPOS_FEN);
+    Stack *ss = &t->stack[STACK_OFFSET];
+    Move move = parse_move(&t->board, "e2e4");
+    int full_penalty = 0, full_bonus = 0;
+    for (int good = 0; good < 2; good++)
+        for (int rank = 0; rank < MAX_MOVES; rank++) {
+            clear_thread(t);
+            (ss - 1)->cont = &t->cont[0][0][PAWN][sq_of(1, 0)];
+            update_quiet_scaled(t, ss, move, 6, good, quiet_malus_scale[rank]);
+            int value = main_history(t, ss, WHITE, move_from(move), E4, PAWN);
+            int continuation = cont_value(ss, 1, PAWN, E4);
+            int pawn = t->pawn_hist[pawn_index(&t->board)][PAWN][E4];
+            if (!rank) {
+                if (good) full_bonus = value;
+                else full_penalty = value;
+            }
+            if (good) assert(value == full_bonus && continuation > 0 && pawn > 0);
+            else assert(value < 0 && value >= full_penalty && continuation < 0 && pawn < 0);
+            if (rank) assert(quiet_malus_scale[rank] <= quiet_malus_scale[rank - 1]);
+        }
+
+    t = position(STARTPOS_FEN);
+    ss = &t->stack[STACK_OFFSET];
+    Board original = t->board;
+    do_move(t, ss, parse_move(&t->board, "e2e4"), false);
+    do_move(t, ss + 1, parse_move(&t->board, "e7e5"), false);
+    assert((ss + 2)->critical_ply == 0);
+    do_null(t, ss + 2);
+    assert((ss + 3)->critical_ply == 3 && (ss + 3)->plies_from_null == 0);
+    unmake_null_move(&t->board);
+    undo_move(t, (ss + 1)->move);
+    undo_move(t, ss->move);
+    assert(memcmp(&t->board, &original, offsetof(Board, undo_stack)) == 0);
+}
+
+static void test_pawn_correction_context(void) {
+    ThreadData *t = position("7k/7p/8/8/8/8/P7/K7 w - - 0 1");
+    Stack *ss = &t->stack[STACK_OFFSET];
+    uint64_t key = t->board.pawn_key;
+    update_correction(t, ss, 8, 0, 100);
+    int saved = t->corr_pawn[0][key % CORR_SIZE][WHITE];
+    assert(saved != 0 && t->corr_pawn[1][key % CORR_SIZE][WHITE] == 0);
+    assert(parse_fen(&t->board, "7k/7p/8/8/8/8/P7/KQ6 w - - 0 1"));
+    assert(t->board.pawn_key == key && queen_context(&t->board) == 1);
+    update_correction(t, ss, 8, 0, -100);
+    assert(t->corr_pawn[0][key % CORR_SIZE][WHITE] == saved);
+    assert(t->corr_pawn[1][key % CORR_SIZE][WHITE] == -saved);
+    clear_thread(t);
+    assert(t->corr_pawn[0][key % CORR_SIZE][WHITE] == 0);
+    assert(t->corr_pawn[1][key % CORR_SIZE][WHITE] == 0);
+}
+
+static void test_history_see(void) {
+    for (int cached = 0; cached < 2; cached++)
+        for (int good = 0; good < 2; good++) {
+            ThreadData *t = position("6k1/8/5p2/4p3/8/5N2/8/6K1 w - - 0 1");
+            Stack *ss = &t->stack[STACK_OFFSET];
+            Move capture = parse_move(&t->board, "f3e5");
+            assert(capture != NO_MOVE && !see_ge(&t->board, capture, QS_SEE_BOUND));
+            t->tactical[has_bit(ss->threats, E5)][PAWN][KNIGHT][E5] = good ? 4096 : -4096;
+            Picker p;
+            picker_init(&p, &t->board, cached ? capture : NO_MOVE, NO_MOVE, QS_SEE_BOUND, true);
+            p.history_see = true;
+            bool found = false;
+            for (Move m; (m = picker_next(&p, t, ss)) != NO_MOVE;)
+                if (m == capture) { assert(!found); found = true; }
+            assert(found == (good != 0));
+        }
+}
+
+static void test_pv_reply(void) {
+    for (int interior = 0; interior < 2; interior++) {
+        ThreadData *t = position(interior ? "8/8/8/8/8/2k5/2b5/Kr6 w - - 0 1" : STARTPOS_FEN);
+        Stack *ss = &t->stack[STACK_OFFSET + interior];
+        t->root_depth = 5;
+        if (interior) {
+            Move legal[MAX_MOVES];
+            assert(legal_moves(&t->board, legal) == 1);
+            tt_store(t->board.hash, 1, legal[0], SCORE_NONE, 0,
+                     BOUND_NONE, 8, true);
+        }
+        int score = negamax(t, ss, -INFINITY_SCORE, INFINITY_SCORE, 1, false, true);
+        assert(score > -INFINITY_SCORE && score < INFINITY_SCORE && t->pv_len[interior] >= 2);
+        Board pv = t->board;
+        for (int i = 0; i < t->pv_len[interior]; i++) {
+            Move m = t->pv[interior][i];
+            assert(move_is_pseudo_legal(&pv, m) && move_is_legal(&pv, m));
+            make_move(&pv, m);
+        }
+    }
 }
 
 static void test_draws(void) {
@@ -345,6 +440,10 @@ int main(void) {
     search_verbose = 0;
     test_picker();
     test_history_context();
+    test_selectivity_state();
+    test_pawn_correction_context();
+    test_history_see();
+    test_pv_reply();
     test_draws();
     test_tt();
     test_qsearch();
@@ -355,6 +454,9 @@ int main(void) {
     test_multipv();
     test_sliders();
     test_board();
+    assert(nnue_load_embedded());
+    test_history_see();
+    test_pv_reply();
     puts("Search, TT, SEE, evasion and perft regressions passed");
     return 0;
 }

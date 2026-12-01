@@ -50,7 +50,9 @@ jobs:
         run: make windows
 
       - name: Run deterministic regressions
-        run: make ARCH_FLAGS="-march=x86-64-v3 -mtune=generic" test
+        run: |
+          make ARCH_FLAGS="-march=x86-64-v3 -mtune=generic" test
+          python3 tests/uci.py ./ravager
 
       - name: Check the network is embedded
         run: |
