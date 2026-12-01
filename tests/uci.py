@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 
 p = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                      stderr=subprocess.PIPE, text=True, bufsize=1)
@@ -29,9 +30,13 @@ def send(line):
 
 def wait(prefix):
     output = []
+    deadline = time.monotonic() + 60
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError((prefix, p.poll(), ''.join(errors)))
         try:
-            line = lines.get(timeout=60)
+            line = lines.get(timeout=remaining)
         except queue.Empty:
             raise AssertionError((prefix, p.poll(), ''.join(errors))) from None
         if line is None:
@@ -85,4 +90,3 @@ finally:
     if p.poll() is None:
         p.kill()
         p.wait()
-
