@@ -135,7 +135,7 @@ typedef struct {
     PieceTo  cont[2][2][12][64];        /* [in check][tactical][piece][to] */
     int16_t  low_ply[LOW_PLY][64][64];
     PieceTo  pawn_hist[PAWN_HIST_SIZE];
-    int16_t  corr_pawn[CORR_SIZE][2];
+    int16_t  corr_pawn[2][CORR_SIZE][2];  /* queenless / queens present */
     int16_t  corr_nonpawn[2][CORR_SIZE][2];
     int16_t  corr_minor[CORR_SIZE][2];
     int16_t  corr_cont[CORR_SIZE][2];
@@ -443,6 +443,9 @@ static void update_inbound(ThreadData *t, Stack *ss, int delta) {
 
 /* Correction history. */
 static inline int corr_sign(uint64_t key) { return 1 - 2 * (int)(key >> 63); }
+static inline int queen_context(const Board *b) {
+    return (b->pieces[WHITE][QUEEN] | b->pieces[BLACK][QUEEN]) != 0;
+}
 static inline int16_t *corr_slot(int16_t table[][2], uint64_t key, int side) {
     return &table[key % CORR_SIZE][side];
 }
@@ -455,7 +458,8 @@ static int correction(const ThreadData *t, const Stack *ss) {
     const Board *b = &t->board;
     int us = b->side;
     int64_t adj = 0;
-    adj += (int64_t)CORR_PAWN_W * corr_sign(b->pawn_key) * t->corr_pawn[b->pawn_key % CORR_SIZE][us];
+    adj += (int64_t)CORR_PAWN_W * corr_sign(b->pawn_key) *
+           t->corr_pawn[queen_context(b)][b->pawn_key % CORR_SIZE][us];
     adj += (int64_t)CORR_MINOR_W * corr_sign(b->minor_key) * t->corr_minor[b->minor_key % CORR_SIZE][us];
     for (int c = 0; c < 2; c++)
         adj += (int64_t)CORR_NONPAWN_W * corr_sign(b->nonpawn_key[c]) *
@@ -478,7 +482,7 @@ static void update_correction(ThreadData *t, const Stack *ss, int depth, int com
     int bonus = clampi(diff * depth * factor / 64, -CORR_MAX / 4, CORR_MAX / 4);
     int16_t *e;
 #define CORR_UPDATE(slot, key) do { e = (slot); int sb = bonus * corr_sign(key); gravity(e, *e, sb, CORR_MAX); } while (0)
-    CORR_UPDATE(corr_slot(t->corr_pawn, b->pawn_key, us), b->pawn_key);
+    CORR_UPDATE(corr_slot(t->corr_pawn[queen_context(b)], b->pawn_key, us), b->pawn_key);
     CORR_UPDATE(corr_slot(t->corr_minor, b->minor_key, us), b->minor_key);
     for (int c = 0; c < 2; c++)
         CORR_UPDATE(corr_slot(t->corr_nonpawn[c], b->nonpawn_key[c], us), b->nonpawn_key[c]);

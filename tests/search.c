@@ -166,7 +166,7 @@ static void test_qsearch(void) {
     t = position("7k/8/5KQ1/8/8/8/8/8 w - - 0 1");
     ss = &t->stack[STACK_OFFSET];
     assert(negamax(t, ss, -INFINITY_SCORE, INFINITY_SCORE, 2, false, true) >= MATE_BOUND);
-    assert(t->corr_pawn[t->board.pawn_key % CORR_SIZE][WHITE] == 0);
+    assert(t->corr_pawn[queen_context(&t->board)][t->board.pawn_key % CORR_SIZE][WHITE] == 0);
 }
 
 static void test_upcoming(void) {
