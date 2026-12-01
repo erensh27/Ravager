@@ -58,8 +58,9 @@ enum {
     HIST_PRUNE_MARGIN = -3186, QS_FUTILITY = 350,
     LMR_KILLER = 775, LMR_NON_PV = 987, LMR_TTPV = 1289, LMR_TTPV_FAIL_LOW = 1136,
     LMR_CUT = 1601, LMR_NON_IMPROVING = 613, LMR_TT_CAPTURE = 999, LMR_CHECK = 1361,
-    LMR_CORR = 448, LMR_ALPHA_RAISE = 384, LMR_OFFSET = 226, LMR_TTPV_DEPTH = 2057,
+    LMR_CORR = 448, LMR_ALPHA_RAISE = 384, LMR_OFFSET = 487, LMR_TTPV_DEPTH = 2057,
     LMR_DEPTH_OFFSET = -400, LMR_CUTOFFS = 900,
+    LMR_CHAIN = 128,
     MAIN_STAT = 26, CONT1_STAT = 37, CONT2_STAT = 33, CONT4_STAT = 13, TACT_STAT = 43,
     CORR_PAWN_W = 1890, CORR_MINOR_W = 1292, CORR_NONPAWN_W = 1887, CORR_CONT_W = 1942,
     POLICY_SCALE = 227, POLICY_OFFSET = -16, POLICY_MAX = 94,
@@ -102,6 +103,7 @@ typedef struct {
     int      ply;
     int      plies_from_null;
     int      cutoffs;          /* fail-highs among this ply's siblings so far */
+    int      critical_ply;     /* start of the current first-choice chain */
     bool     ttpv, tactical;
     Bitboard threats, threat_pawn, threat_minor, threat_rook;
 } Stack;
@@ -731,6 +733,7 @@ static inline void do_move(ThreadData *t, Stack *ss, Move m, bool tactical) {
     tt_prefetch(b->hash);
     t->keys[t->key_root + ss->ply + 1] = b->hash;
     (ss + 1)->plies_from_null = ss->plies_from_null + 1;
+    (ss + 1)->critical_ply = ss->critical_ply;
     add_node(t);
 }
 
@@ -748,6 +751,7 @@ static inline void do_null(ThreadData *t, Stack *ss) {
     tt_prefetch(b->hash);
     t->keys[t->key_root + ss->ply + 1] = b->hash;
     (ss + 1)->plies_from_null = 0;
+    (ss + 1)->critical_ply = ss->ply + 1;
     add_node(t);
 }
 
@@ -892,6 +896,7 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
     Board *b = &t->board;
     int ply = ss->ply;
     bool root = ply == 0;
+    if (root) ss->critical_ply = 0;
     if (should_stop(t)) return 0;
     if (pv_node) t->pv_len[ply] = 0;
     if (ply > t->seldepth) t->seldepth = ply;
@@ -1100,7 +1105,10 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
         int r_depth = (depth - 1) / 2;
         bool quiet = !move_is_noisy(b, tt_move);
         ss->excluded = tt_move;
+        int saved_critical = ss->critical_ply;
+        ss->critical_ply = ply;
         int value = negamax(t, ss, r_beta - 1, r_beta, r_depth, cut_node, false);
+        ss->critical_ply = saved_critical;
         ss->excluded = NO_MOVE;
         if (stopped()) return 0;
         if (value == SCORE_NONE) sext = 1;
@@ -1144,6 +1152,7 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
 
         int lmr = lmr_table[depth < 63 ? depth : 63][moves_made + 1 < 63 ? moves_made + 1 : 63];
         lmr += LMR_OFFSET;
+        lmr -= LMR_CHAIN * clampi(ply - ss->critical_ply, 0, 8);
         lmr += !pv_node * LMR_NON_PV;
         lmr -= ss->ttpv * LMR_TTPV;
         lmr += (ss->ttpv && hit.score != SCORE_NONE && hit.score <= alpha) * LMR_TTPV_FAIL_LOW;
@@ -1198,7 +1207,9 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
             }
             int new_depth = depth + ext;
             int reduced = clampi(new_depth - r, 0, new_depth + 1);
+            (ss + 1)->critical_ply = ply + 1;
             score = -negamax(t, ss + 1, -alpha - 1, -alpha, reduced, true, false);
+            (ss + 1)->critical_ply = ss->critical_ply;
             ss->reduction = 1024;
             if (score > alpha && r > 1) {
                 bool deeper = score > best_score + DEEPER_BASE + DEEPER_MUL * r;
