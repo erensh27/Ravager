@@ -143,6 +143,7 @@ static ThreadData **threads = NULL;
 static int thread_count = 0;
 static int lmr_table[64][64];
 static int lmp_table[2][12];
+static int quiet_malus_scale[MAX_MOVES];
 static uint64_t cont_keys[13][64];
 
 /* ------------------------------------------------------------------ */
@@ -346,6 +347,10 @@ static inline int hist_delta(const HistConf *c, int depth, bool good) {
     return good ? hist_bonus(c, depth) : -hist_malus(c, depth);
 }
 
+static inline int quiet_delta(const HistConf *c, int depth, bool good, int scale) {
+    return good ? hist_bonus(c, depth) : -hist_malus(c, depth) * scale / 1024;
+}
+
 static inline void gravity(int16_t *v, int modulator, int delta, int max) {
     int nv = *v + delta - modulator * abs(delta) / max;
     *v = (int16_t)clampi(nv, -max, max);
@@ -382,7 +387,7 @@ static void update_main(ThreadData *t, Bitboard threats, int side, int from, int
     gravity(&t->from_to[side][ft][tt][from][to], t->from_to[side][ft][tt][from][to], delta, MAX_HISTORY);
 }
 
-static void update_cont(Stack *ss, int piece, int to, int depth, bool good) {
+static void update_cont_scaled(Stack *ss, int piece, int to, int depth, bool good, int scale) {
     static const int backs[3] = {1, 2, 4}, muls[3] = {CONT1_STAT, CONT2_STAT, CONT4_STAT};
     static const HistConf *confs[3] = {&H_CONT1, &H_CONT2, &H_CONT4};
     int sum = 0;
@@ -391,21 +396,29 @@ static void update_cont(Stack *ss, int piece, int to, int depth, bool good) {
     for (int i = 0; i < 3; i++) {
         Stack *p = ss - backs[i];
         if (!p->cont) continue;
-        gravity(&(*p->cont)[piece][to], sum, hist_delta(confs[i], depth, good), MAX_HISTORY);
+        gravity(&(*p->cont)[piece][to], sum, quiet_delta(confs[i], depth, good, scale), MAX_HISTORY);
     }
 }
 
-static void update_quiet_single(ThreadData *t, Stack *ss, Move m, int depth, bool good) {
+static void update_cont(Stack *ss, int piece, int to, int depth, bool good) {
+    update_cont_scaled(ss, piece, to, depth, good, 1024);
+}
+
+static void update_quiet_scaled(ThreadData *t, Stack *ss, Move m, int depth, bool good, int scale) {
     const Board *b = &t->board;
     int from = move_from(m), to = move_to(m), piece = b->piece_on[from];
-    update_main(t, ss->threats, b->side, from, to, piece, hist_delta(&H_MAIN, depth, good));
+    update_main(t, ss->threats, b->side, from, to, piece, quiet_delta(&H_MAIN, depth, good, scale));
     if (ss->ply < LOW_PLY) {
         int16_t *lp = &t->low_ply[ss->ply][from][to];
-        gravity(lp, *lp, hist_delta(&H_MAIN, depth, good) / 2, MAX_HISTORY);
+        gravity(lp, *lp, quiet_delta(&H_MAIN, depth, good, scale) / 2, MAX_HISTORY);
     }
-    update_cont(ss, piece, to, depth, good);
+    update_cont_scaled(ss, piece, to, depth, good, scale);
     int16_t *ph = &t->pawn_hist[pawn_index(b)][piece][to];
-    gravity(ph, *ph, hist_delta(&H_PAWN, depth, good), MAX_HISTORY);
+    gravity(ph, *ph, quiet_delta(&H_PAWN, depth, good, scale), MAX_HISTORY);
+}
+
+static void update_quiet_single(ThreadData *t, Stack *ss, Move m, int depth, bool good) {
+    update_quiet_scaled(t, ss, m, depth, good, 1024);
 }
 
 static void update_tactical(ThreadData *t, Stack *ss, const Move *moves, int n, Move best, int depth) {
@@ -1240,8 +1253,13 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
         if (!move_is_noisy(b, best_move)) {
             ss->killer = best_move;
             int bonus_depth = depth + (!in_check && static_eval <= best_score) + (!root && (ss - 1)->move == NO_MOVE);
-            for (int i = 0; i < n_quiets; i++)
-                update_quiet_single(t, ss, quiets[i], bonus_depth, quiets[i] == best_move);
+            int failed = 0;
+            for (int i = 0; i < n_quiets; i++) {
+                bool good = quiets[i] == best_move;
+                /* Later alternatives carried less expectation of success. */
+                int scale = good ? 1024 : quiet_malus_scale[failed++];
+                update_quiet_scaled(t, ss, quiets[i], bonus_depth, good, scale);
+            }
         }
         update_tactical(t, ss, tacticals, n_tacticals, best_move, depth);
     }
@@ -1708,6 +1726,10 @@ void search_set_multipv(int n) {
 int search_get_multipv(void) { return multi_pv; }
 
 void search_init(void) {
+    for (int i = 0; i < MAX_MOVES; i++) {
+        int denominator = 1024 + 45 * i;
+        quiet_malus_scale[i] = 1024 * 1024 / (denominator * denominator / 1024);
+    }
     for (int d = 0; d < 64; d++)
         for (int m = 0; m < 64; m++)
             lmr_table[d][m] = (d && m) ? (int)((0.99 + log((double)d) * log((double)m) / 2.60) * 1024.0) : 0;
