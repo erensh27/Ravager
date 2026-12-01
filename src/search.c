@@ -943,6 +943,10 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
             }
             return hit.score;
         }
+        if (depth >= 7 && hit.depth >= depth + (hit.score >= beta) && !is_decisive(hit.score) &&
+            ((hit.bound == BOUND_UPPER && hit.score >= beta) ||
+             (hit.bound == BOUND_LOWER && hit.score <= alpha)))
+            tt_decay_depth(b->hash, hit.depth, hit.bound);
     }
     compute_threats(b, ss);
     if (excluded == NO_MOVE) ss->ttpv = pv_node || (tt_hit && hit.pv);

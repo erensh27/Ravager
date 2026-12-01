@@ -158,6 +158,23 @@ Move tt_probe_move(uint64_t hash) {
     return tt_probe(hash, 0, 0, &hit) ? hit.move : NO_MOVE;
 }
 
+/* Reduce the replacement priority of a deep bound that could not answer
+ * this window. Concurrent replacement remains best-effort, as in probes. */
+bool tt_decay_depth(uint64_t hash, int expected_depth, int expected_bound) {
+    if (expected_depth < 7 || expected_depth > 250 ||
+        (expected_bound != BOUND_LOWER && expected_bound != BOUND_UPPER)) return false;
+    TTBucket *bucket = bucket_of(hash);
+    for (int i = 0; i < BUCKET_SIZE; i++) {
+        TTEntry *e = &bucket->entry[i];
+        if (TT_READ(e->key) != (uint16_t)hash ||
+            (TT_READ(e->genbound) & 3) != expected_bound) continue;
+        uint8_t encoded = (uint8_t)(expected_depth + 1);
+        return atomic_compare_exchange_strong_explicit(&e->depth, &encoded,
+                    (uint8_t)expected_depth, memory_order_relaxed, memory_order_relaxed);
+    }
+    return false;
+}
+
 void tt_prefetch(uint64_t hash) {
     if (table) __builtin_prefetch(bucket_of(hash));
 }

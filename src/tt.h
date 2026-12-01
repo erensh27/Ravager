@@ -26,5 +26,6 @@ void tt_store(uint64_t hash, int ply, Move move, int score, int eval,
 int  tt_hashfull(void);
 Move tt_probe_move(uint64_t hash);
 void tt_prefetch(uint64_t hash);
+bool tt_decay_depth(uint64_t hash, int expected_depth, int expected_bound);
 
 #endif
