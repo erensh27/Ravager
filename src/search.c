@@ -55,6 +55,7 @@ enum {
     PROBCUT_MARGIN = 176, PROBCUT_IMPROVING = 78, PROBCUT_EVAL_DIV = 289,
     PROBCUT_SEE_SCALE = 266, PROBCUT_ADA_OFFSET = 50, PROBCUT_ADA_DIV = 300,
     HIST_LMR_DIV = 17017, QS_SEE_BOUND = -141, MAIN_SEE_BOUND = -93,
+    QS_SEE_HIST_DIV = 48,
     DEEPER_BASE = 32, DEEPER_MUL = 8, SHALLOWER_MARGIN = 16,
     HIST_PRUNE_MARGIN = -3186, QS_FUTILITY = 350,
     LMR_KILLER = 775, LMR_NON_PV = 987, LMR_TTPV = 1289, LMR_TTPV_FAIL_LOW = 1136,
@@ -552,7 +553,7 @@ typedef struct {
     Stage stage;
     Move  tt_move, killer;
     bool  skip_quiets;
-    bool  noisy_only, in_check;
+    bool  noisy_only, in_check, history_see;
     int   see_threshold;
 } Picker;
 
@@ -566,6 +567,7 @@ static void picker_init(Picker *p, const Board *b, Move tt_move, Move killer, in
     p->in_check = b->checkers != 0;
     p->noisy_only = noisy_only && !p->in_check;
     p->see_threshold = see_threshold;
+    p->history_see = false;
 }
 
 static void score_noisy(const ThreadData *t, const Stack *ss, MoveList *ml, int start) {
@@ -631,13 +633,23 @@ static void score_quiets(const ThreadData *t, const Stack *ss, MoveList *ml, int
 }
 
 /* Best remaining move, demoting captures that fail the SEE threshold. */
-static int picker_select(Picker *p, const Board *b) {
+static int picker_see_threshold(const Picker *p, const ThreadData *t, const Stack *ss, Move m) {
+    if (!p->history_see) return p->see_threshold;
+    const Board *b = &t->board;
+    int to = move_to(m);
+    int history = t->tactical[has_bit(ss->threats, to)][captured_type(b, m)][b->piece_on[move_from(m)]][to];
+    return p->see_threshold - history / QS_SEE_HIST_DIV;
+}
+
+static int picker_select(Picker *p, const ThreadData *t, const Stack *ss) {
+    const Board *b = &t->board;
     MoveList *ml = &p->list;
     while (p->idx < ml->count) {
         int best = p->idx;
         for (int i = p->idx + 1; i < ml->count; i++)
             if (ml->scores[i] > ml->scores[best]) best = i;
-        if (!p->in_check && ml->scores[best] >= MIN_WINNING && !see_ge(b, ml->moves[best], p->see_threshold)) {
+        if (!p->in_check && ml->scores[best] >= MIN_WINNING &&
+            !see_ge(b, ml->moves[best], picker_see_threshold(p, t, ss, ml->moves[best]))) {
             ml->scores[best] -= WINNING_BONUS;
             continue;
         }
@@ -654,7 +666,7 @@ static Move picker_next(Picker *p, ThreadData *t, const Stack *ss) {
     case ST_TT:
         p->stage = p->in_check ? ST_GEN_EVASIONS : ST_GEN_NOISY;
         if (p->tt_move != NO_MOVE && (!p->noisy_only ||
-            (move_is_noisy(b, p->tt_move) && see_ge(b, p->tt_move, p->see_threshold))))
+            (move_is_noisy(b, p->tt_move) && see_ge(b, p->tt_move, picker_see_threshold(p, t, ss, p->tt_move)))))
             return p->tt_move;
         break;
     case ST_GEN_NOISY:
@@ -663,7 +675,7 @@ static Move picker_next(Picker *p, ThreadData *t, const Stack *ss) {
         p->stage = ST_GOOD_NOISY;
         break;
     case ST_GOOD_NOISY: {
-        int i = picker_select(p, b);
+        int i = picker_select(p, t, ss);
         if (i >= 0 && p->list.scores[i] >= MIN_WINNING) {
             p->idx++;
             if (p->list.moves[i] == p->tt_move) continue;
@@ -689,7 +701,7 @@ static Move picker_next(Picker *p, ThreadData *t, const Stack *ss) {
         }
         break;
     case ST_REMAINING: {
-        int i = picker_select(p, b);
+        int i = picker_select(p, t, ss);
         if (i < 0) { p->stage = ST_DONE; return NO_MOVE; }
         p->idx++;
         Move m = p->list.moves[i];
@@ -709,7 +721,7 @@ static Move picker_next(Picker *p, ThreadData *t, const Stack *ss) {
         p->stage = ST_EVASIONS;
         break;
     case ST_EVASIONS: {
-        int i = picker_select(p, b);
+        int i = picker_select(p, t, ss);
         if (i < 0) { p->stage = ST_DONE; return NO_MOVE; }
         p->idx++;
         if (p->list.moves[i] == p->tt_move) continue;
@@ -838,6 +850,7 @@ static int qsearch(ThreadData *t, Stack *ss, int alpha, int beta, bool pv_node) 
     int futility = stand_pat + QS_FUTILITY;
     Picker p;
     picker_init(&p, b, tt_move, NO_MOVE, QS_SEE_BOUND, true);
+    p.history_see = true;
     Move m;
     while ((m = picker_next(&p, t, ss)) != NO_MOVE) {
         if (!move_is_legal(b, m)) continue;
