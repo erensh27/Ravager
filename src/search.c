@@ -1204,13 +1204,18 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
         moves_made++;
         int ext = m == tt_move ? sext : 0;
         if (ext >= 2) ss->dext++;
+        bool pv_floor = pv_node && ((root && t->root_depth >= 2) ||
+            (m == tt_move && hit.depth > 0 &&
+             (hit.depth > 1 || (hit.score != SCORE_NONE && is_decisive(hit.score)))));
 
         do_move(t, ss, m, !quiet);
         (ss + 1)->ply = ply + 1;
         int score;
         if (moves_made == 1) {
             ss->reduction = 0;
-            score = -negamax(t, ss + 1, -beta, -alpha, depth + ext - 1, !pv_node && !cut_node, pv_node);
+            int child_depth = depth + ext - 1;
+            if (pv_floor && child_depth < 1) child_depth = 1;
+            score = -negamax(t, ss + 1, -beta, -alpha, child_depth, !pv_node && !cut_node, pv_node);
         } else {
             int r;
             if (depth > 2 && moves_made > 1 + root) {
@@ -1240,8 +1245,11 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
             } else if (score > alpha && score < best_score + SHALLOWER_MARGIN) {
                 new_depth--;
             }
-            if (pv_node && score > alpha && score < beta)
-                score = -negamax(t, ss + 1, -beta, -alpha, new_depth - 1, false, true);
+            if (pv_node && score > alpha && score < beta) {
+                int child_depth = new_depth - 1;
+                if (pv_floor && child_depth < 1) child_depth = 1;
+                score = -negamax(t, ss + 1, -beta, -alpha, child_depth, false, true);
+            }
         }
         undo_move(t, m);
         if (ext >= 2) ss->dext--;
