@@ -47,6 +47,7 @@ enum {
     ASP_DELTA = 12, ASP_DIVISOR = 30155, ASP_GROWTH = 43,
     RFP_MARGIN = 65, RFP_IMPROVING = 76,
     NMP_IMPROVING = 132, NMP_DEPTH_MUL = -8, NMP_EVAL_DIV = 174,
+    NMP_NEAR_MARGIN = 57,
     SEE_QUIET_MARGIN = -62, SEE_NOISY_MARGIN = -28, SEE_HIST_MUL = 25,
     FUT_BASE = 86, FUT_MUL = 70,
     RAZOR_BASE = 123, RAZOR_MUL = 295,
@@ -1051,6 +1052,10 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
                 int verify = negamax(t, ss, beta - 1, beta, nm_depth, false, false);
                 t->nmp_banned[b->side] = false;
                 if (verify >= beta) return verify;
+            } else if (!is_decisive(beta) && !is_decisive(null_score) &&
+                       null_score >= beta - NMP_NEAR_MARGIN) {
+                /* A narrow null fail-low suggests a real move can hold. */
+                depth--;
             }
         }
     }
