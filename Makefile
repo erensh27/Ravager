@@ -54,7 +54,10 @@ bench: $(TARGET)
 ifeq ($(OS),Windows_NT)
 TEST_EXT := .exe
 endif
-TEST_BINS := tests/search-test$(TEST_EXT) tests/nnue-test$(TEST_EXT) tests/tablebase-test$(TEST_EXT)
+TEST_BINS := tests/search-test$(TEST_EXT) tests/nnue-test$(TEST_EXT) tests/tablebase-test$(TEST_EXT) tests/tt-test$(TEST_EXT)
+
+tests/tt-test$(TEST_EXT): tests/tt.c src/tt.c src/tt.h src/ravager.h src/bitboard.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG -o $@ tests/tt.c $(LDFLAGS) $(LDLIBS)
 
 tests/search-test$(TEST_EXT): tests/search.c src/search.c $(filter-out src/uci.o src/search.o,$(OBJ))
 	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG -o $@ tests/search.c $(filter-out src/uci.o src/search.o,$(OBJ)) $(LDFLAGS) $(LDLIBS)
@@ -69,6 +72,7 @@ test: $(TEST_BINS)
 	./tests/search-test$(TEST_EXT)
 	./tests/nnue-test$(TEST_EXT)
 	./tests/tablebase-test$(TEST_EXT)
+	./tests/tt-test$(TEST_EXT)
 
 clean:
 	rm -f $(OBJ) $(DEP) $(TARGET) $(RELEASE) $(WINDOWS) $(TEST_BINS)

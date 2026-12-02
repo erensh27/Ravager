@@ -3,12 +3,22 @@ name: dev-builds
 # Builds Linux and Windows binaries with the network embedded and commits
 # them to dev-builds/. No GitHub release is created.
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'nnue/**'
+      - 'nets/**'
+      - 'tests/**'
+      - 'Makefile'
+      - '.github/workflows/dev-builds.yml'
   push:
     branches: [main]
     paths:
       - 'src/**'
       - 'nnue/**'
       - 'nets/**'
+      - 'tests/**'
       - 'Makefile'
       - '.github/workflows/dev-builds.yml'
   workflow_dispatch:
@@ -17,7 +27,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: dev-builds
+  group: dev-builds-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -39,6 +49,11 @@ jobs:
       - name: Build Windows binary
         run: make windows
 
+      - name: Run deterministic regressions
+        run: |
+          make ARCH_FLAGS="-march=x86-64-v3 -mtune=generic" test
+          python3 tests/uci.py ./ravager
+
       - name: Check the network is embedded
         run: |
           for f in ravager-linux-x64-avx2 ravager-windows-x64-avx2.exe; do
@@ -48,6 +63,7 @@ jobs:
           done
 
       - name: Commit to dev-builds/
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           mkdir -p dev-builds
           cp ravager-linux-x64-avx2 ravager-windows-x64-avx2.exe dev-builds/
