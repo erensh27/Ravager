@@ -1087,7 +1087,7 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
     int pc_beta = beta + PROBCUT_MARGIN - improving * PROBCUT_IMPROVING;
     if (pc_beta > TB_WIN_BOUND - 1) pc_beta = TB_WIN_BOUND - 1;
     if (cut_node && !in_check && excluded == NO_MOVE && depth >= 3 && !is_decisive(beta) &&
-        !(tt_hit && hit.score != SCORE_NONE && hit.score < pc_beta)) {
+        (hit.score != SCORE_NONE ? hit.score >= pc_beta : eval >= beta)) {
         int depth_base = depth - 3 - (static_eval - beta) / PROBCUT_EVAL_DIV;
         int see_pivot = (pc_beta - static_eval) * PROBCUT_SEE_SCALE / 256;
         Picker p;
