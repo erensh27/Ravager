@@ -45,23 +45,23 @@ static int multi_pv = 1;
 
 enum {
     ASP_DELTA = 12, ASP_DIVISOR = 30155, ASP_GROWTH = 43,
-    RFP_MARGIN = 65, RFP_IMPROVING = 76,
+    RFP_MARGIN = 58, RFP_IMPROVING = 67,
     NMP_IMPROVING = 132, NMP_DEPTH_MUL = -8, NMP_EVAL_DIV = 174,
     NMP_NEAR_MARGIN = 57,
-    SEE_QUIET_MARGIN = -62, SEE_NOISY_MARGIN = -28, SEE_HIST_MUL = 25,
+    SEE_QUIET_MARGIN = -53, SEE_NOISY_MARGIN = -17, SEE_HIST_MUL = 25,
     FUT_BASE = 82, FUT_MUL = 75,
-    RAZOR_BASE = 123, RAZOR_MUL = 295,
+    RAZOR_BASE = 0, RAZOR_MUL = 391,
     DEXT_MARGIN = 13, TEXT_MARGIN = 201,
     PROBCUT_MARGIN = 176, PROBCUT_IMPROVING = 59, PROBCUT_EVAL_DIV = 304,
     PROBCUT_SEE_SCALE = 266, PROBCUT_ADA_OFFSET = 50, PROBCUT_ADA_DIV = 300,
     HIST_LMR_DIV = 17017, QS_SEE_BOUND = -141, MAIN_SEE_BOUND = -93,
     QS_SEE_HIST_DIV = 48,
-    DEEPER_BASE = 32, DEEPER_MUL = 8, SHALLOWER_MARGIN = 16,
+    DEEPER_BASE = 39, DEEPER_MUL = 8, SHALLOWER_MARGIN = 10,
     HIST_PRUNE_MARGIN = -3186, QS_FUTILITY = 350,
     LMR_KILLER = 775, LMR_NON_PV = 987, LMR_TTPV = 1289, LMR_TTPV_FAIL_LOW = 1136,
     LMR_CUT = 1727, LMR_NON_IMPROVING = 613, LMR_TT_CAPTURE = 999, LMR_CHECK = 1361,
     LMR_CORR = 448, LMR_ALPHA_RAISE = 384, LMR_OFFSET = 487, LMR_TTPV_DEPTH = 2057,
-    LMR_DEPTH_OFFSET = -400, LMR_CUTOFFS = 980,
+    LMR_DEPTH_OFFSET = -400, LMR_CUTOFFS = 1026,
     LMR_CHAIN = 128,
     MAIN_STAT = 26, CONT1_STAT = 37, CONT2_STAT = 33, CONT4_STAT = 13, TACT_STAT = 43,
     CORR_PAWN_W = 1890, CORR_MINOR_W = 1292, CORR_NONPAWN_W = 1887, CORR_CONT_W = 1942,
@@ -1782,8 +1782,8 @@ void search_init(void) {
         for (int m = 0; m < 64; m++)
             lmr_table[d][m] = (d && m) ? (int)((0.99 + log((double)d) * log((double)m) / 2.60) * 1024.0) : 0;
     for (int d = 0; d < 12; d++) {
-        lmp_table[0][d] = (int)(2.5 + 2.0 * d * d / 4.5);
-        lmp_table[1][d] = (int)(4.0 + 4.0 * d * d / 4.5);
+        lmp_table[0][d] = (int)(2.25 + 0.755 * d * d);
+        lmp_table[1][d] = (int)(3.5 + 0.94 * d * d);
     }
     uint64_t s = 0x2545F4914F6CDD1DULL;
     for (int p = 0; p < 13; p++)
