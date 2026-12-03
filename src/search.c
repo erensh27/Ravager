@@ -1144,7 +1144,7 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
             else
                 sext = 1;
         } else if (!pv_node && value >= beta) {
-            return value;   /* multi-cut */
+            return is_decisive(value) ? value : (value * r_depth + beta) / (r_depth + 1);   /* multi-cut */
         } else if (hit.score >= beta) {
             sext = -3 + pv_node;
         } else if (cut_node) {
