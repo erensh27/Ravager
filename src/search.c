@@ -69,6 +69,7 @@ enum {
     HINDSIGHT_EXT = 1419, HINDSIGHT_RED = 2494, HINDSIGHT_RED_EVAL = 128,
     OPTIMISM_OFFSET = 196, OPTIMISM_MAT_BASE = 1869, MATERIAL_SCALE_BASE = 856,
     QUIET_CHECK_SEE = 175,
+    TM_EVAL_PER_CP = 2, TM_EVAL_CLAMP = 250, TM_EVAL_MIN = 600, TM_EVAL_MAX = 1200,
 };
 
 typedef struct { int bonus_mul, bonus_off, bonus_max, malus_mul, malus_off, malus_max; } HistConf;
@@ -164,6 +165,8 @@ static double opt_time, hard_time, max_time, base_opt, base_hard;
 static int   tm_stability, tm_failed_low;
 static double tm_forced;              /* time multiplier once the best move is shown forced */
 static Move  tm_prev_best;
+static int   tm_eval_scale;           /* 1000ths: score-trend multiplier on the time budget */
+static int   tm_prev_score;           /* score of the previous completed iteration */
 
 static int64_t elapsed_ms(void) {
     struct timespec now;
@@ -221,6 +224,8 @@ static void setup_time(const Board *b) {
     tm_failed_low = 0;
     tm_forced = 1.0;
     tm_prev_best = NO_MOVE;
+    tm_eval_scale = 1000;
+    tm_prev_score = SCORE_NONE;
 }
 
 static void tm_rescale(double node_fraction) {
@@ -229,6 +234,7 @@ static void tm_rescale(double node_fraction) {
     mult *= 1.0 + 0.34 * tm_failed_low;
     if (node_fraction >= 0) mult *= (1.62 - node_fraction) * 1.40;
     mult *= tm_forced;
+    mult *= tm_eval_scale / 1000.0;
     opt_time = base_opt * mult;
     hard_time = base_hard * mult;
     if (opt_time > max_time) opt_time = max_time;
@@ -1492,6 +1498,16 @@ static void iterative_deepening(ThreadData *t) {
             if (v < r_beta) tm_forced = depth >= 12 ? 0.627 : 0.386;
         }
         if (time_managed && depth > 4) {
+            /* A score falling behind the previous iteration means the position is
+             * getting worse, so the remaining budget is worth less; a rising
+             * score is worth a little more. */
+            if (tm_prev_score != SCORE_NONE && !is_decisive(score) && !is_decisive(tm_prev_score)) {
+                int drop = clampi(tm_prev_score - score, -TM_EVAL_CLAMP, TM_EVAL_CLAMP);
+                tm_eval_scale = 1000 - drop * TM_EVAL_PER_CP;
+                if (tm_eval_scale < TM_EVAL_MIN) tm_eval_scale = TM_EVAL_MIN;
+                if (tm_eval_scale > TM_EVAL_MAX) tm_eval_scale = TM_EVAL_MAX;
+            }
+            tm_prev_score = score;
             tm_stability = best == tm_prev_best ? tm_stability + 1 : 0;
             double frac = -1;
             if (depth > 8 && best != NO_MOVE) {
