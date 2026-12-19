@@ -219,6 +219,8 @@ bool parse_fen(Board *out, const char *fen) {
     }
     b->full_move_number = 1;
     if (*p) b->full_move_number = atoi(p);
+    if (b->full_move_number < 1) b->full_move_number = 1;
+    b->game_ply = 2 * (b->full_move_number - 1) + (b->side == BLACK);
 
     if (b->ep_square != NO_SQUARE) {   /* keep only capturable en-passant squares */
         int us = b->side, cap = b->ep_square + (us == WHITE ? -8 : 8);

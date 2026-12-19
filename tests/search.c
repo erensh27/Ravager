@@ -411,6 +411,22 @@ static void test_sliders(void) {
         }
 }
 
+static void test_game_ply(void) {
+    Board b, replay;
+    assert(parse_fen(&replay, STARTPOS_FEN));
+    assert(replay.game_ply == 0);
+    make_move(&replay, parse_move(&replay, "e2e4"));
+    assert(replay.game_ply == 1 && replay.full_move_number == 1);
+    assert(parse_fen(&b, "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"));
+    assert(b.game_ply == 1);
+    make_move(&replay, parse_move(&replay, "d7d5"));
+    assert(replay.game_ply == 2 && replay.full_move_number == 2);
+    assert(parse_fen(&b, "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"));
+    assert(b.game_ply == 2);
+    assert(parse_fen(&b, "4k3/8/8/8/8/8/8/4K3 b - - 0 8"));
+    assert(b.game_ply == 15);
+}
+
 static void test_board(void) {
     static const struct { const char *fen; int depth; uint64_t nodes; } cases[] = {
         {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 5, 4865609},
@@ -453,6 +469,7 @@ int main(void) {
     test_searchmoves();
     test_multipv();
     test_sliders();
+    test_game_ply();
     test_board();
     assert(nnue_load_embedded());
     test_history_see();

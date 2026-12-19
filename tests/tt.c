@@ -21,6 +21,37 @@ static void test_decay(void) {
     assert(!tt_decay_depth(key, 6, BOUND_LOWER));
 }
 
+static const TTEntry *entry_of(uint64_t key) {
+    TTBucket *bucket = bucket_of(key);
+    for (int i = 0; i < BUCKET_SIZE; i++) {
+        const TTEntry *e = &bucket->entry[i];
+        if (TT_READ(e->depth) && TT_READ(e->key) == (uint16_t)key) return e;
+    }
+    return NULL;
+}
+
+static void test_age(void) {
+    uint64_t key = UINT64_C(0x1234000000004321);
+    tt_clear();
+    for (int bound = BOUND_EXACT; bound <= BOUND_NONE; bound++)
+        for (int pv = 0; pv < 2; pv++) {
+            tt_store(key, 0, 42, 100, 50, bound, 12, pv != 0);
+            const TTEntry *e = entry_of(key);
+            assert(e && age_of(e) == 0);
+        }
+
+    while (generation != 248) tt_new_search();
+    tt_store(key, 0, 42, 100, 50, BOUND_UPPER, 12, true);
+    const TTEntry *e = entry_of(key);
+    assert(e && age_of(e) == 0);
+    tt_new_search();
+    assert(generation == 0);
+    assert(age_of(e) == 1);
+    tt_clear();
+    tt_store(key, 0, 42, 100, 50, BOUND_EXACT, 12, false);
+    assert(age_of(entry_of(key)) == 0);
+}
+
 static void *contend(void *arg) {
     uintptr_t id = (uintptr_t)arg;
     for (int i = 0; i < 30000; i++) {
@@ -40,6 +71,8 @@ static void *contend(void *arg) {
 int main(void) {
     tt_alloc(1);
     test_decay();
+    tt_clear();
+    test_age();
     tt_clear();
     pthread_t workers[8];
     for (uintptr_t i = 0; i < 8; i++) assert(!pthread_create(&workers[i], NULL, contend, (void *)i));
