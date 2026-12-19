@@ -1378,12 +1378,16 @@ static void iterative_deepening(ThreadData *t) {
         if (n_lines < 1) n_lines = 1;
     }
 
-    for (int depth = 1; depth <= max_depth; depth++) {
+    /* Lazy SMP: helpers enter one ply later and use a wider aspiration window,
+     * so the threads explore different trees instead of repeating the main
+     * search. The main thread is unchanged. */
+    int helper = t->id & 1;
+    for (int depth = 1 + helper; depth <= max_depth; depth++) {
         t->root_depth = depth;
         t->seldepth = 0;
         t->root_skip_count = 0;
         t->optimism[0] = t->optimism[1] = 0;
-        int alpha = -INFINITY_SCORE, beta = INFINITY_SCORE, delta = ASP_DELTA, fail_high = 0;
+        int alpha = -INFINITY_SCORE, beta = INFINITY_SCORE, delta = ASP_DELTA + helper * ASP_DELTA, fail_high = 0;
         if (depth > 1 && average != SCORE_NONE) {
             t->optimism[b->side] = 128 * average / (abs(average) + OPTIMISM_OFFSET);
             t->optimism[b->side ^ 1] = -t->optimism[b->side];
