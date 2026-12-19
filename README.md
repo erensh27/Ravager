@@ -1,4 +1,4 @@
-# Ravager 3
+# Ravager Chess Engine
 
 <p align="center"><img src="assets/ravager.png" alt="Ravager Logo" width="320"/></p>
 
