@@ -104,7 +104,8 @@ static inline int score_from_tt(int score, int ply, int rule50) {
 
 /* Age in generations, robust to wraparound. */
 static inline int age_of(const TTEntry *e) {
-    return ((GEN_CYCLE + generation - TT_READ(e->genbound)) & 0xF8) / GEN_STEP;
+    uint8_t stored_generation = TT_READ(e->genbound) & 0xF8;
+    return ((GEN_CYCLE + generation - stored_generation) & 0xF8) / GEN_STEP;
 }
 
 bool tt_probe(uint64_t hash, int ply, int rule50, TTHit *hit) {

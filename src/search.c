@@ -145,6 +145,14 @@ typedef struct {
 
 static ThreadData **threads = NULL;
 static int thread_count = 0;
+static pthread_t *helper_handles = NULL;
+static int helper_count = 0;
+static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pool_start_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t pool_done_cond = PTHREAD_COND_INITIALIZER;
+static int pool_generation = 0, pool_done = 0;
+static bool pool_stop = false;
+static void *thread_main(void *arg);
 static int lmr_table[64][64];
 static int lmp_table[2][12];
 static int quiet_malus_scale[MAX_MOVES];
@@ -164,6 +172,8 @@ static double opt_time, hard_time, max_time, base_opt, base_hard;
 static int   tm_stability, tm_failed_low;
 static double tm_forced;              /* time multiplier once the best move is shown forced */
 static Move  tm_prev_best;
+static int   tm_prev_score = SCORE_NONE;
+static int   tm_prev_side;
 
 static int64_t elapsed_ms(void) {
     struct timespec now;
@@ -223,12 +233,12 @@ static void setup_time(const Board *b) {
     tm_prev_best = NO_MOVE;
 }
 
-static void tm_rescale(double node_fraction) {
+static void tm_rescale(double node_fraction, double falling) {
     static const double stability_scale[5] = {2.50, 1.20, 0.90, 0.80, 0.75};
     double mult = stability_scale[tm_stability < 4 ? tm_stability : 4];
     mult *= 1.0 + 0.34 * tm_failed_low;
     if (node_fraction >= 0) mult *= (1.62 - node_fraction) * 1.40;
-    mult *= tm_forced;
+    mult *= tm_forced * falling;
     opt_time = base_opt * mult;
     hard_time = base_hard * mult;
     if (opt_time > max_time) opt_time = max_time;
@@ -550,6 +560,7 @@ typedef enum { ST_TT, ST_GEN_NOISY, ST_GOOD_NOISY, ST_KILLER, ST_GEN_QUIET, ST_R
 typedef struct {
     MoveList list;
     int   idx;
+    int   noisy_left;
     Stage stage;
     Move  tt_move, killer;
     bool  skip_quiets;
@@ -560,6 +571,7 @@ typedef struct {
 static void picker_init(Picker *p, const Board *b, Move tt_move, Move killer, int see_threshold, bool noisy_only) {
     p->list.count = 0;
     p->idx = 0;
+    p->noisy_left = 0;
     p->stage = ST_TT;
     p->tt_move = tt_move;
     p->killer = killer;
@@ -692,6 +704,7 @@ static Move picker_next(Picker *p, ThreadData *t, const Stack *ss) {
         break;
     case ST_GEN_QUIET:
         p->stage = ST_REMAINING;
+        p->noisy_left = p->list.count - p->idx;
         if (!p->skip_quiets) {
             MoveList q;
             generate_quiets(b, &q);
@@ -701,11 +714,13 @@ static Move picker_next(Picker *p, ThreadData *t, const Stack *ss) {
         }
         break;
     case ST_REMAINING: {
+        if (p->skip_quiets && !p->noisy_left) { p->stage = ST_DONE; return NO_MOVE; }
         int i = picker_select(p, t, ss);
         if (i < 0) { p->stage = ST_DONE; return NO_MOVE; }
         p->idx++;
         Move m = p->list.moves[i];
-        if (p->skip_quiets && !move_is_noisy(b, m)) continue;
+        if (move_is_noisy(b, m)) p->noisy_left--;
+        else if (p->skip_quiets) continue;
         if (m == p->tt_move || m == p->killer) continue;
         return m;
     }
@@ -832,8 +847,9 @@ static int qsearch(ThreadData *t, Stack *ss, int alpha, int beta, bool pv_node) 
                 stand_pat = hit.score;
         } else {
             raw = raw_eval(t);
-            tt_store(b->hash, ply, NO_MOVE, SCORE_NONE, raw, BOUND_NONE, 0, ss->ttpv);
             stand_pat = ss->static_eval = adjust_eval(t, raw, corr);
+            if (stand_pat < beta)
+                tt_store(b->hash, ply, NO_MOVE, SCORE_NONE, raw, BOUND_NONE, 0, ss->ttpv);
         }
         if (stand_pat >= beta) {
             int score = is_decisive(stand_pat) ? stand_pat : (stand_pat + beta) / 2;
@@ -1373,17 +1389,22 @@ static void iterative_deepening(ThreadData *t) {
     Stack *ss = &t->stack[STACK_OFFSET];
     int mate_hits = 0;
     int n_lines = 1;
+    int iter_prev_score = SCORE_NONE;
     if (t->id == 0 && multi_pv > 1) {
         n_lines = multi_pv < t->root_move_count ? multi_pv : t->root_move_count;
         if (n_lines < 1) n_lines = 1;
     }
 
-    for (int depth = 1; depth <= max_depth; depth++) {
+    /* Lazy SMP: helpers enter one ply later and use a wider aspiration window,
+     * so the threads explore different trees instead of repeating the main
+     * search. The main thread is unchanged. */
+    int helper = t->id & 1;
+    for (int depth = 1 + helper; depth <= max_depth; depth++) {
         t->root_depth = depth;
         t->seldepth = 0;
         t->root_skip_count = 0;
         t->optimism[0] = t->optimism[1] = 0;
-        int alpha = -INFINITY_SCORE, beta = INFINITY_SCORE, delta = ASP_DELTA, fail_high = 0;
+        int alpha = -INFINITY_SCORE, beta = INFINITY_SCORE, delta = ASP_DELTA + helper * ASP_DELTA, fail_high = 0;
         if (depth > 1 && average != SCORE_NONE) {
             t->optimism[b->side] = 128 * average / (abs(average) + OPTIMISM_OFFSET);
             t->optimism[b->side ^ 1] = -t->optimism[b->side];
@@ -1393,6 +1414,8 @@ static void iterative_deepening(ThreadData *t) {
         }
         int score;
         if (n_lines == 1) {
+            Move iter_pv[MAX_PLY + 1];
+            int iter_pv_len = 0;
             for (;;) {
                 int draft = depth - fail_high;
                 if (draft < (depth + 1) / 2) draft = (depth + 1) / 2;
@@ -1404,21 +1427,21 @@ static void iterative_deepening(ThreadData *t) {
                     alpha = clampi(score - delta, -INFINITY_SCORE, INFINITY_SCORE);
                     fail_high = 0;
                     if (t->id == 0) {
-                        if (time_managed && tm_failed_low < 2) { tm_failed_low++; tm_rescale(-1); }
+                        if (time_managed && tm_failed_low < 2) { tm_failed_low++; tm_rescale(-1, 1.0); }
                         if (elapsed_ms() > 2000) report(t, depth, score, BOUND_UPPER, t->best_pv, t->best_pv_len, 0);
                     }
                 } else if (score >= beta) {
                     beta = clampi(score + delta, -INFINITY_SCORE, INFINITY_SCORE);
                     if (!is_decisive(score)) fail_high++;
                     if (t->pv_len[0] > 0) {
-                        memcpy(t->best_pv, t->pv[0], (size_t)t->pv_len[0] * sizeof(Move));
-                        t->best_pv_len = t->pv_len[0];
+                        memcpy(iter_pv, t->pv[0], (size_t)t->pv_len[0] * sizeof(Move));
+                        iter_pv_len = t->pv_len[0];
                     }
-                    if (t->id == 0 && elapsed_ms() > 2000) report(t, depth, score, BOUND_LOWER, t->best_pv, t->best_pv_len, 0);
+                    if (t->id == 0 && elapsed_ms() > 2000) report(t, depth, score, BOUND_LOWER, iter_pv, iter_pv_len, 0);
                 } else {
                     if (t->pv_len[0] > 0) {
-                        memcpy(t->best_pv, t->pv[0], (size_t)t->pv_len[0] * sizeof(Move));
-                        t->best_pv_len = t->pv_len[0];
+                        memcpy(iter_pv, t->pv[0], (size_t)t->pv_len[0] * sizeof(Move));
+                        iter_pv_len = t->pv_len[0];
                     }
                     break;
                 }
@@ -1428,6 +1451,10 @@ static void iterative_deepening(ThreadData *t) {
 
             t->completed = depth;
             t->score = score;
+            if (iter_pv_len > 0) {
+                memcpy(t->best_pv, iter_pv, (size_t)iter_pv_len * sizeof(Move));
+                t->best_pv_len = iter_pv_len;
+            }
             average = average == SCORE_NONE ? score : (2 * score + average) / 3;
 
             if (t->id != 0) continue;
@@ -1498,8 +1525,21 @@ static void iterative_deepening(ThreadData *t) {
                 uint64_t n = atomic_load_explicit(&t->nodes, memory_order_relaxed);
                 frac = n ? (double)t->root_nodes[move_from(best)][move_to(best)] / (double)n : -1;
             }
-            tm_rescale(frac);
+            int diff = 0;
+            if (!is_decisive(score)) {
+                if (iter_prev_score != SCORE_NONE && !is_decisive(iter_prev_score))
+                    diff += iter_prev_score - score;
+                if (tm_prev_score != SCORE_NONE && !is_decisive(tm_prev_score)) {
+                    int prev = tm_prev_side != b->side ? -tm_prev_score : tm_prev_score;
+                    diff += 2 * (prev - score);
+                }
+            }
+            double falling = 1.0 + 0.0045 * diff;
+            if (falling < 0.65) falling = 0.65;
+            if (falling > 1.65) falling = 1.65;
+            tm_rescale(frac, falling);
         }
+        iter_prev_score = score;
         tm_prev_best = best;
 
         if (limits.mate > 0 && score >= MATE_BOUND && (MATE_SCORE - score + 1) / 2 <= limits.mate) break;
@@ -1515,6 +1555,71 @@ static void *thread_main(void *arg) {
     nnue_prepare_search(&t->board);   /* network state is thread-local */
     iterative_deepening(t);
     return NULL;
+}
+
+static void *helper_main(void *arg) {
+    ThreadData *t = arg;
+    int seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&pool_mutex);
+        while (!pool_stop && seen == pool_generation)
+            pthread_cond_wait(&pool_start_cond, &pool_mutex);
+        if (pool_stop) {
+            pthread_mutex_unlock(&pool_mutex);
+            break;
+        }
+        seen = pool_generation;
+        pthread_mutex_unlock(&pool_mutex);
+        thread_main(t);
+        pthread_mutex_lock(&pool_mutex);
+        pool_done++;
+        if (pool_done >= helper_count) pthread_cond_broadcast(&pool_done_cond);
+        pthread_mutex_unlock(&pool_mutex);
+    }
+    return NULL;
+}
+
+static void helper_pool_start_work(void) {
+    if (!helper_count) return;
+    pthread_mutex_lock(&pool_mutex);
+    pool_done = 0;
+    pool_generation++;
+    pthread_cond_broadcast(&pool_start_cond);
+    pthread_mutex_unlock(&pool_mutex);
+}
+
+static void helper_pool_wait_work(void) {
+    if (!helper_count) return;
+    pthread_mutex_lock(&pool_mutex);
+    while (pool_done < helper_count) pthread_cond_wait(&pool_done_cond, &pool_mutex);
+    pthread_mutex_unlock(&pool_mutex);
+}
+
+static void helper_pool_stop(void) {
+    if (!helper_handles) return;
+    pthread_mutex_lock(&pool_mutex);
+    pool_stop = true;
+    pthread_cond_broadcast(&pool_start_cond);
+    pthread_mutex_unlock(&pool_mutex);
+    for (int i = 0; i < helper_count; i++) pthread_join(helper_handles[i], NULL);
+    free(helper_handles);
+    helper_handles = NULL;
+    helper_count = 0;
+    pool_generation = 0;
+    pool_done = 0;
+    pool_stop = false;
+}
+
+static void helper_pool_create(void) {
+    int want = thread_count - 1;
+    if (want <= 0) return;
+    helper_handles = calloc((size_t)want, sizeof *helper_handles);
+    if (!helper_handles) return;
+    helper_count = 0;
+    for (int i = 1; i < thread_count; i++) {
+        if (pthread_create(&helper_handles[helper_count], NULL, helper_main, threads[i])) break;
+        helper_count++;
+    }
 }
 
 /* Thread voting: weight each thread's move by depth and relative score. */
@@ -1650,12 +1755,7 @@ void search_run(const Board *root, const uint64_t *history, int history_len,
 
     for (int i = 0; i < thread_count; i++) reset_thread(threads[i], &rb, history, history_len);
 
-    pthread_t handles[thread_count > 1 ? thread_count : 1];
-    int launched = 1;
-    for (int i = 1; i < thread_count; i++) {
-        if (pthread_create(&handles[i], NULL, thread_main, threads[i])) break;
-        launched++;
-    }
+    helper_pool_start_work();
     thread_main(threads[0]);
 
     /* UCI: never answer before "stop"/"ponderhit" in infinite or ponder mode. */
@@ -1664,7 +1764,7 @@ void search_run(const Board *root, const uint64_t *history, int history_len,
         pthread_cond_wait(&wake_cond, &wake_mutex);
     pthread_mutex_unlock(&wake_mutex);
     atomic_store(&stop_flag, true);
-    for (int i = 1; i < launched; i++) pthread_join(handles[i], NULL);
+    helper_pool_wait_work();
 
     /* Stopped before the first iteration finished: still answer with a searched move. */
     if (!threads[0]->best_pv_len) {
@@ -1681,6 +1781,13 @@ void search_run(const Board *root, const uint64_t *history, int history_len,
     ThreadData *best = multi_pv > 1 ? threads[0] : select_best_thread();
     if (best != threads[0] && best->best_pv_len)
         report(best, best->completed, best->score, BOUND_EXACT, best->best_pv, best->best_pv_len, 0);
+
+    if (time_managed && best->completed > 0 && !is_decisive(best->score)) {
+        tm_prev_score = best->score;
+        tm_prev_side = rb.side;
+    } else if (time_managed) {
+        tm_prev_score = SCORE_NONE;
+    }
 
     Move bm = best->best_pv_len ? validated(&rb, best->best_pv[0]) : NO_MOVE;
     if (bm == NO_MOVE && threads[0]->root_move_count > 0) bm = threads[0]->root_moves[0];
@@ -1741,11 +1848,13 @@ static void clear_thread(ThreadData *t) {
 
 void search_clear(void) {
     for (int i = 0; i < thread_count; i++) clear_thread(threads[i]);
+    tm_prev_score = SCORE_NONE;
     eval_clear_pawn_hash();
 }
 
 void search_set_threads(int n) {
     if (n < 1) n = 1;
+    helper_pool_stop();
     for (int i = 0; i < thread_count; i++) rv_aligned_free(threads[i]);
     free(threads);
     threads = calloc((size_t)n, sizeof *threads);
@@ -1763,6 +1872,7 @@ void search_set_threads(int n) {
         threads[i] = t;
         thread_count++;
     }
+    helper_pool_create();
 }
 
 int search_get_threads(void) { return thread_count; }
