@@ -588,7 +588,7 @@ static void score_noisy(const ThreadData *t, const Stack *ss, MoveList *ml, int 
 static void score_quiets(const ThreadData *t, const Stack *ss, MoveList *ml, int start) {
     const Board *b = &t->board;
     int us = b->side, them = us ^ 1;
-    const PieceTo *c1 = (ss - 1)->cont, *c2 = (ss - 2)->cont;
+    const PieceTo *c1 = (ss - 1)->cont, *c2 = (ss - 2)->cont, *c4 = (ss - 4)->cont;
     const PieceTo *ph = &t->pawn_hist[pawn_index(b)];
     Bitboard their_king = b->pieces[them][KING], their_queens = b->pieces[them][QUEEN];
     Bitboard their_rooks = b->pieces[them][ROOK];
@@ -601,6 +601,7 @@ static void score_quiets(const ThreadData *t, const Stack *ss, MoveList *ml, int
         if (ss->ply < LOW_PLY) s += t->low_ply[ss->ply][from][to];
         if (c1) s += (*c1)[piece][to];
         if (c2) s += (*c2)[piece][to];
+        if (c4) s += (*c4)[piece][to];
         s += (*ph)[piece][to];
         if (move_gives_check(b, m) && see_ge(b, m, -QUIET_CHECK_SEE)) s += 10000;
         switch (pt) {
