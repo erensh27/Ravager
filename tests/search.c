@@ -168,7 +168,11 @@ static void test_history_see(void) {
             Stack *ss = &t->stack[STACK_OFFSET];
             Move capture = parse_move(&t->board, "f3e5");
             assert(capture != NO_MOVE && !see_ge(&t->board, capture, QS_SEE_BOUND));
-            t->tactical[has_bit(ss->threats, E5)][PAWN][KNIGHT][E5] = good ? 4096 : -4096;
+            /* Saturate the entry so the history term clears this capture's SEE
+               with a wide margin; a fixed mid-range value sits within a few
+               centipawns of the tuned QS_SEE_BOUND and breaks on any retune. */
+            t->tactical[has_bit(ss->threats, E5)][PAWN][KNIGHT][E5] =
+                (int16_t)(good ? MAX_HISTORY : -MAX_HISTORY);
             Picker p;
             picker_init(&p, &t->board, cached ? capture : NO_MOVE, NO_MOVE, QS_SEE_BOUND, true);
             p.history_see = true;
