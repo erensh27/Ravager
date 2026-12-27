@@ -207,6 +207,14 @@ static int pawn_pairs(const Frame *f, Bitboard changed, int p, uint32_t *out, in
 /* ---- accumulator row kernels: dst = src + sum(adds) - sum(subs) ---- */
 
 typedef struct { const uint32_t *add, *sub; int nadd, nsub; } RowOps;
+typedef uint16_t v16u16 __attribute__((vector_size(32)));
+typedef uint16_t v32u16 __attribute__((vector_size(64)));
+
+/* Swap 8-element chunks 1 and 2 inside each 32-element block so packus_epi16
+ * outputs natural order without a cross-lane permute. */
+static inline int pack_idx(int j) {
+    return (j & ~31) | ((j & 8) << 1) | ((j & 16) >> 1) | (j & 7);
+}
 
 static void psqt_rows_scalar(int16_t *dst, const int16_t *src, const RowOps *o) {
     if (dst != src) memcpy(dst, src, WIDTH * sizeof(int16_t));
@@ -253,17 +261,17 @@ static void psqt_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
     prefetch_rows((const char *)pw, WIDTH * 2, o, 0, 256);
     for (int tile = 0; tile < WIDTH; tile += 128) {
         if (tile + 128 < WIDTH) prefetch_rows((const char *)pw, WIDTH * 2, o, (size_t)(tile + 128) * 2, 256);
-        __m256i v[8];
-        for (int k = 0; k < 8; k++) v[k] = _mm256_load_si256((const void *)(src + tile + k * 16));
+        v16u16 v[8];
+        for (int k = 0; k < 8; k++) v[k] = (v16u16)_mm256_load_si256((const void *)(src + tile + k * 16));
         for (int r = 0; r < o->nadd; r++) {
             const int16_t *row = pw + (size_t)o->add[r] * WIDTH + tile;
-            for (int k = 0; k < 8; k++) v[k] = _mm256_add_epi16(v[k], _mm256_load_si256((const void *)(row + k * 16)));
+            for (int k = 0; k < 8; k++) v[k] += (v16u16)_mm256_load_si256((const void *)(row + k * 16));
         }
         for (int r = 0; r < o->nsub; r++) {
             const int16_t *row = pw + (size_t)o->sub[r] * WIDTH + tile;
-            for (int k = 0; k < 8; k++) v[k] = _mm256_sub_epi16(v[k], _mm256_load_si256((const void *)(row + k * 16)));
+            for (int k = 0; k < 8; k++) v[k] -= (v16u16)_mm256_load_si256((const void *)(row + k * 16));
         }
-        for (int k = 0; k < 8; k++) _mm256_store_si256((void *)(dst + tile + k * 16), v[k]);
+        for (int k = 0; k < 8; k++) _mm256_store_si256((void *)(dst + tile + k * 16), (__m256i)v[k]);
     }
 }
 
@@ -273,22 +281,20 @@ static void aux_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
         if (dst != src) memcpy(dst, src, WIDTH * sizeof(int16_t));
         return;
     }
-    prefetch_rows((const char *)aw, WIDTH, o, 0, 128);
     for (int tile = 0; tile < WIDTH; tile += 128) {
-        if (tile + 128 < WIDTH) prefetch_rows((const char *)aw, WIDTH, o, (size_t)tile + 128, 128);
-        __m256i v[8];
-        for (int k = 0; k < 8; k++) v[k] = _mm256_load_si256((const void *)(src + tile + k * 16));
+        v16u16 v[8];
+        for (int k = 0; k < 8; k++) v[k] = (v16u16)_mm256_load_si256((const void *)(src + tile + k * 16));
         for (int r = 0; r < o->nadd; r++) {
             const int8_t *row = aw + (size_t)o->add[r] * WIDTH + tile;
             for (int k = 0; k < 8; k++)
-                v[k] = _mm256_add_epi16(v[k], _mm256_cvtepi8_epi16(_mm_load_si128((const void *)(row + k * 16))));
+                v[k] += (v16u16)_mm256_cvtepi8_epi16(_mm_load_si128((const void *)(row + k * 16)));
         }
         for (int r = 0; r < o->nsub; r++) {
             const int8_t *row = aw + (size_t)o->sub[r] * WIDTH + tile;
             for (int k = 0; k < 8; k++)
-                v[k] = _mm256_sub_epi16(v[k], _mm256_cvtepi8_epi16(_mm_load_si128((const void *)(row + k * 16))));
+                v[k] -= (v16u16)_mm256_cvtepi8_epi16(_mm_load_si128((const void *)(row + k * 16)));
         }
-        for (int k = 0; k < 8; k++) _mm256_store_si256((void *)(dst + tile + k * 16), v[k]);
+        for (int k = 0; k < 8; k++) _mm256_store_si256((void *)(dst + tile + k * 16), (__m256i)v[k]);
     }
 }
 
@@ -317,17 +323,17 @@ static void psqt_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) 
     prefetch_rows((const char *)pw, WIDTH * 2, o, 0, 512);
     for (int tile = 0; tile < WIDTH; tile += 256) {
         if (tile + 256 < WIDTH) prefetch_rows((const char *)pw, WIDTH * 2, o, (size_t)(tile + 256) * 2, 512);
-        __m512i v[8];
-        for (int k = 0; k < 8; k++) v[k] = _mm512_load_si512((const void *)(src + tile + k * 32));
+        v32u16 v[8];
+        for (int k = 0; k < 8; k++) v[k] = (v32u16)_mm512_load_si512((const void *)(src + tile + k * 32));
         for (int r = 0; r < o->nadd; r++) {
             const int16_t *row = pw + (size_t)o->add[r] * WIDTH + tile;
-            for (int k = 0; k < 8; k++) v[k] = _mm512_add_epi16(v[k], _mm512_load_si512((const void *)(row + k * 32)));
+            for (int k = 0; k < 8; k++) v[k] += (v32u16)_mm512_load_si512((const void *)(row + k * 32));
         }
         for (int r = 0; r < o->nsub; r++) {
             const int16_t *row = pw + (size_t)o->sub[r] * WIDTH + tile;
-            for (int k = 0; k < 8; k++) v[k] = _mm512_sub_epi16(v[k], _mm512_load_si512((const void *)(row + k * 32)));
+            for (int k = 0; k < 8; k++) v[k] -= (v32u16)_mm512_load_si512((const void *)(row + k * 32));
         }
-        for (int k = 0; k < 8; k++) _mm512_store_si512((void *)(dst + tile + k * 32), v[k]);
+        for (int k = 0; k < 8; k++) _mm512_store_si512((void *)(dst + tile + k * 32), (__m512i)v[k]);
     }
 }
 
@@ -337,22 +343,20 @@ static void aux_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) {
         if (dst != src) memcpy(dst, src, WIDTH * sizeof(int16_t));
         return;
     }
-    prefetch_rows((const char *)aw, WIDTH, o, 0, 512);
     for (int tile = 0; tile < WIDTH; tile += 512) {
-        if (tile + 512 < WIDTH) prefetch_rows((const char *)aw, WIDTH, o, (size_t)tile + 512, 512);
-        __m512i v[16];
-        for (int k = 0; k < 16; k++) v[k] = _mm512_load_si512((const void *)(src + tile + k * 32));
+        v32u16 v[16];
+        for (int k = 0; k < 16; k++) v[k] = (v32u16)_mm512_load_si512((const void *)(src + tile + k * 32));
         for (int r = 0; r < o->nadd; r++) {
             const int8_t *row = aw + (size_t)o->add[r] * WIDTH + tile;
             for (int k = 0; k < 16; k++)
-                v[k] = _mm512_add_epi16(v[k], _mm512_cvtepi8_epi16(_mm256_load_si256((const void *)(row + k * 32))));
+                v[k] += (v32u16)_mm512_cvtepi8_epi16(_mm256_load_si256((const void *)(row + k * 32)));
         }
         for (int r = 0; r < o->nsub; r++) {
             const int8_t *row = aw + (size_t)o->sub[r] * WIDTH + tile;
             for (int k = 0; k < 16; k++)
-                v[k] = _mm512_sub_epi16(v[k], _mm512_cvtepi8_epi16(_mm256_load_si256((const void *)(row + k * 32))));
+                v[k] -= (v32u16)_mm512_cvtepi8_epi16(_mm256_load_si256((const void *)(row + k * 32)));
         }
-        for (int k = 0; k < 16; k++) _mm512_store_si512((void *)(dst + tile + k * 32), v[k]);
+        for (int k = 0; k < 16; k++) _mm512_store_si512((void *)(dst + tile + k * 32), (__m512i)v[k]);
     }
 }
 
@@ -543,7 +547,8 @@ static void activate_scalar(const Frame *f, const Board *b, uint8_t *x) {
         int side = b->side ^ p;
         const int16_t *ps = f->psqt[side], *th = f->thr[side];
         for (int i = 0; i < HALF; i++) {
-            int l = wrap(ps[i] + th[i]), r = wrap(ps[i + HALF] + th[i + HALF]);
+            int k = pack_idx(i);
+            int l = wrap(ps[k] + th[k]), r = wrap(ps[k + HALF] + th[k + HALF]);
             x[p * HALF + i] = (uint8_t)((clip(l) * clip(r)) >> 9);
         }
     }
@@ -566,7 +571,7 @@ static void activate_avx2(const Frame *f, const Board *b, uint8_t *x) {
             r1 = _mm256_min_epi16(r1, cap);
             /* (l << 7) * r >> 16 == l * r >> 9; negative right-hand values pack to zero. */
             __m256i q0 = _mm256_mulhi_epi16(l0, r0), q1 = _mm256_mulhi_epi16(l1, r1);
-            _mm256_store_si256((void *)(x + p * HALF + i), _mm256_permute4x64_epi64(_mm256_packus_epi16(q0, q1), 0xd8));
+            _mm256_store_si256((void *)(x + p * HALF + i), _mm256_packus_epi16(q0, q1));
         }
     }
 }
@@ -721,12 +726,12 @@ bool net_load(const unsigned char *bytes, size_t count) {
     for (size_t r = 0; r < AUX; r++) {
         const int8_t *src = (const int8_t *)bytes + r * WIDTH;
         int8_t *dst = (int8_t *)fresh + r * WIDTH;
-        for (int j = 0; j < WIDTH; j++) dst[j] = src[col[j]];
+        for (int j = 0; j < WIDTH; j++) dst[j] = src[col[pack_idx(j)]];
     }
     for (size_t r = 0; r < PSQT + 1; r++) {   /* piece-square rows and the bias row */
         int16_t src[WIDTH], dst[WIDTH];
         memcpy(src, bytes + AUX_BYTES + r * WIDTH * 2, sizeof src);
-        for (int j = 0; j < WIDTH; j++) dst[j] = src[col[j]];
+        for (int j = 0; j < WIDTH; j++) dst[j] = src[col[pack_idx(j)]];
         memcpy(fresh + AUX_BYTES + r * WIDTH * 2, dst, sizeof dst);
     }
 #ifdef __linux__
