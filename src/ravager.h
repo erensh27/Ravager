@@ -182,6 +182,7 @@ void generate_moves(Board *b, MoveList *ml);      /* pseudo-legal; filter with m
 void generate_evasions(Board *b, MoveList *ml);   /* fully legal; check evasions only */
 void generate_captures(Board *b, MoveList *ml);   /* captures, all promotions, en passant */
 void generate_quiets(Board *b, MoveList *ml);     /* the complement of generate_captures */
+void generate_quiets_into(const Board *b, MoveList *ml); /* appends to ml */
 bool move_is_pseudo_legal(const Board *b, Move m);
 bool move_is_legal(const Board *b, Move m);       /* for pseudo-legal moves */
 bool move_gives_check(const Board *b, Move m);
