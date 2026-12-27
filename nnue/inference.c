@@ -93,7 +93,16 @@ static Bitboard pair_files[64];
 
 static uint16_t square_offset[12][64], piece_span[12];
 static uint32_t piece_base[12];
-static uint8_t square_rank[12][64][64];
+static Bitboard empty_attacks[7][64];
+static const uint8_t ea_idx[12] = {0, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6};
+
+static inline uint32_t rank_of_target(int a, int ff, int tt) {
+#if defined(__BMI2__) && (defined(__x86_64__) || defined(__i386__))
+    return (uint32_t)__builtin_popcountll(_bzhi_u64(empty_attacks[ea_idx[a]][ff], (unsigned)tt));
+#else
+    return (uint32_t)__builtin_popcountll(empty_attacks[ea_idx[a]][ff] & ((1ULL << tt) - 1));
+#endif
+}
 static int32_t key_base[12][12];
 static uint8_t key_dup[12][12];
 
@@ -137,7 +146,7 @@ static void feature_tables(void) {
         for (int s = 0; s < 64; s++) {
             square_offset[p][s] = (uint16_t)n;
             Bitboard bb = attacks(p, s, 0);
-            for (int to = 0; to < 64; to++) square_rank[p][s][to] = (uint8_t)popcount(bb & ((1ULL << to) - 1));
+            empty_attacks[ea_idx[p]][s] = bb;
             if (p % 6 != PAWN || (s >= 8 && s < 56)) n += popcount(bb);
         }
         piece_base[p] = global;
@@ -182,7 +191,7 @@ static int edge_list(const Frame *fr, const Frame *other, Bitboard changed,
             int32_t kb = key_base[a][v];
             if (kb >= 0 && !(key_dup[a][v] && ff < tt)) {
                 assert(n < CAP);
-                out[n++] = (uint32_t)kb + square_offset[a][ff] + square_rank[a][ff][tt];
+                out[n++] = (uint32_t)kb + square_offset[a][ff] + rank_of_target(a, ff, tt);
             }
         }
     }
@@ -190,8 +199,10 @@ static int edge_list(const Frame *fr, const Frame *other, Bitboard changed,
 }
 
 static int pawn_pairs(const Frame *f, Bitboard changed, int p, uint32_t *out, int n) {
+    Bitboard chp = changed & f->pawns;
+    if (!chp) return n;
     Bitboard pawns = f->pawns;
-    for (Bitboard left = changed & pawns; left; left &= left - 1) {
+    for (Bitboard left = chp; left; left &= left - 1) {
         int s = lsb(left), flip = f->view[p];
         pawns &= ~(1ULL << s);  /* Pairs with two changed pawns are emitted once. */
         unsigned a = (unsigned)((s ^ flip) - 8 + ((f->squares[s] / 6 ^ p) * 48));
@@ -204,6 +215,65 @@ static int pawn_pairs(const Frame *f, Bitboard changed, int p, uint32_t *out, in
         }
     }
     return n;
+}
+
+static void edge_list_both(const Frame *fr, const Frame *other, Bitboard changed,
+                           Bitboard attackers, uint32_t *out0, int *n0p,
+                           uint32_t *out1, int *n1p) {
+    int fl0 = fr->view[0], fl1 = fr->view[1];
+    int n0 = *n0p, n1 = *n1p;
+    for (Bitboard left = attackers & fr->men; left; left &= left - 1) {
+        int from = __builtin_ctzll(left), ap = fr->squares[from];
+        int a0 = ap, a1 = ap < 6 ? ap + 6 : ap - 6;
+        int ff0 = from ^ fl0, ff1 = from ^ fl1;
+        Bitboard targets = fr->attf[from] & fr->men;
+        if (other && !(changed & (1ULL << from)))
+            targets &= ~(other->attf[from] & other->men & ~changed);
+        for (Bitboard t = targets; t; t &= t - 1) {
+            int to = __builtin_ctzll(t), vp = fr->squares[to];
+            int v0 = vp, v1 = vp < 6 ? vp + 6 : vp - 6;
+            int tt0 = to ^ fl0, tt1 = to ^ fl1;
+            int32_t kb0 = key_base[a0][v0];
+            if (kb0 >= 0) {
+                assert(n0 < CAP && n1 < CAP);
+                uint32_t valid0 = (uint32_t)!(key_dup[a0][v0] && ff0 < tt0);
+                out0[n0] = (uint32_t)kb0 + square_offset[a0][ff0] + rank_of_target(a0, ff0, tt0);
+                n0 += (int)valid0;
+                uint32_t valid1 = (uint32_t)!(key_dup[a1][v1] && ff1 < tt1);
+                out1[n1] = (uint32_t)key_base[a1][v1] + square_offset[a1][ff1] + rank_of_target(a1, ff1, tt1);
+                n1 += (int)valid1;
+            }
+        }
+    }
+    *n0p = n0; *n1p = n1;
+}
+
+static void pawn_pairs_both(const Frame *f, Bitboard changed,
+                            uint32_t *out0, int *n0p, uint32_t *out1, int *n1p) {
+    Bitboard chp = changed & f->pawns;
+    if (!chp) return;
+    Bitboard pawns = f->pawns;
+    int fl0 = f->view[0], fl1 = f->view[1];
+    int n0 = *n0p, n1 = *n1p;
+    for (Bitboard left = chp; left; left &= left - 1) {
+        int s = lsb(left);
+        pawns &= ~(1ULL << s);
+        unsigned cs = (unsigned)(f->squares[s] >= 6);
+        unsigned a0 = (unsigned)((s ^ fl0) - 8 + cs * 48);
+        unsigned a1 = (unsigned)((s ^ fl1) - 8 + (cs ^ 1) * 48);
+        for (Bitboard partners = pawns & pair_files[s]; partners; partners &= partners - 1) {
+            int to = lsb(partners);
+            unsigned ct = (unsigned)(f->squares[to] >= 6);
+            unsigned v0 = (unsigned)((to ^ fl0) - 8 + ct * 48);
+            unsigned hi0 = a0 > v0 ? a0 : v0, lo0 = a0 < v0 ? a0 : v0;
+            unsigned v1 = (unsigned)((to ^ fl1) - 8 + (ct ^ 1) * 48);
+            unsigned hi1 = a1 > v1 ? a1 : v1, lo1 = a1 < v1 ? a1 : v1;
+            assert(n0 < CAP && n1 < CAP);
+            out0[n0++] = hi0 * (hi0 - 1) / 2 + lo0;
+            out1[n1++] = hi1 * (hi1 - 1) / 2 + lo1;
+        }
+    }
+    *n0p = n0; *n1p = n1;
 }
 
 /* ---- accumulator row kernels: dst = src + sum(adds) - sum(subs) ---- */
@@ -257,6 +327,21 @@ static void psqt_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
                 v = _mm256_sub_epi16(v, _mm256_load_si256((const void *)(cap + j)));
                 _mm256_store_si256((void *)(dst + j), v);
             }
+        }
+        return;
+    }
+    if (o->nadd == 2 && o->nsub == 2) {
+        const int16_t *a0 = pw + (size_t)o->add[0] * WIDTH;
+        const int16_t *a1 = pw + (size_t)o->add[1] * WIDTH;
+        const int16_t *s0 = pw + (size_t)o->sub[0] * WIDTH;
+        const int16_t *s1 = pw + (size_t)o->sub[1] * WIDTH;
+        for (int j = 0; j < WIDTH; j += 16) {
+            v16u16 v = (v16u16)_mm256_load_si256((const void *)(src + j));
+            v = v - (v16u16)_mm256_load_si256((const void *)(s0 + j))
+                  + (v16u16)_mm256_load_si256((const void *)(a0 + j))
+                  - (v16u16)_mm256_load_si256((const void *)(s1 + j))
+                  + (v16u16)_mm256_load_si256((const void *)(a1 + j));
+            _mm256_store_si256((void *)(dst + j), (__m256i)v);
         }
         return;
     }
@@ -322,6 +407,21 @@ static void psqt_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) 
         }
         return;
     }
+    if (o->nadd == 2 && o->nsub == 2) {
+        const int16_t *a0 = pw + (size_t)o->add[0] * WIDTH;
+        const int16_t *a1 = pw + (size_t)o->add[1] * WIDTH;
+        const int16_t *s0 = pw + (size_t)o->sub[0] * WIDTH;
+        const int16_t *s1 = pw + (size_t)o->sub[1] * WIDTH;
+        for (int j = 0; j < WIDTH; j += 32) {
+            v32u16 v = (v32u16)_mm512_load_si512(src + j);
+            v = v - (v32u16)_mm512_load_si512(s0 + j)
+                  + (v32u16)_mm512_load_si512(a0 + j)
+                  - (v32u16)_mm512_load_si512(s1 + j)
+                  + (v32u16)_mm512_load_si512(a1 + j);
+            _mm512_store_si512(dst + j, (__m512i)v);
+        }
+        return;
+    }
     prefetch_rows((const char *)pw, WIDTH * 2, o, 0, 512);
     for (int tile = 0; tile < WIDTH; tile += 256) {
         if (tile + 256 < WIDTH) prefetch_rows((const char *)pw, WIDTH * 2, o, (size_t)(tile + 256) * 2, 512);
@@ -365,13 +465,21 @@ static void aux_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) {
 static void (*psqt_rows)(int16_t *, const int16_t *, const RowOps *) = psqt_rows_scalar;
 static void (*aux_rows)(int16_t *, const int16_t *, const RowOps *) = aux_rows_scalar;
 
-static uint64_t square_diff(const uint8_t *x, const uint8_t *y) {
+static inline uint64_t square_diff(const uint8_t *x, const uint8_t *y) {
+#if defined(__AVX2__)
+    __m256i e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const void *)x), _mm256_loadu_si256((const void *)y));
+    __m256i e1 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const void *)(x + 32)), _mm256_loadu_si256((const void *)(y + 32)));
+    uint64_t lo = (uint32_t)_mm256_movemask_epi8(e0);
+    uint64_t hi = (uint32_t)_mm256_movemask_epi8(e1);
+    return ~(lo | (hi << 32));
+#else
     uint64_t m = 0;
     for (int i = 0; i < 4; i++) {
         __m128i e = _mm_cmpeq_epi8(_mm_loadu_si128((const void *)(x + i * 16)), _mm_loadu_si128((const void *)(y + i * 16)));
         m |= (uint64_t)(~(unsigned)_mm_movemask_epi8(e) & 0xffffu) << (i * 16);
     }
     return m;
+#endif
 }
 
 /* Piece-square accumulator from scratch (verification and fresh frames). */
@@ -443,8 +551,8 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
         }
     }
 
+    /* Piece-square part. */
     for (int p = 0; p < 2; p++) {
-        /* Piece-square part. */
         if (old && old->view[p] == f->view[p] && old->bucket[p] == f->bucket[p]) {
             uint32_t add[64], sub[64];
             int na = 0, ns = 0;
@@ -460,18 +568,33 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
         } else {
             psqt_scratch(f, p);
         }
+    }
 
-        /* Threat part: only edges of affected attackers (and the pawn pairs, if a pawn moved) differ. */
-        if (old && old->view[p] == f->view[p]) {
-            uint32_t add[CAP], sub[CAP];
-            int na = edge_list(f, old, changed, affected, p, add, 0);
-            int ns = edge_list(old, f, changed, affected, p, sub, 0);
-            na = pawn_pairs(f, changed, p, add, na);
-            ns = pawn_pairs(old, changed, p, sub, ns);
-            RowOps ops = {add, sub, na, ns};
-            aux_rows(f->thr[p], old->thr[p], &ops);
-        } else {
-            threats_scratch(f, p);
+    /* Threat part: share bitboard scanning across both perspectives when neither king flipped. */
+    if (old && old->view[0] == f->view[0] && old->view[1] == f->view[1]) {
+        uint32_t add0[CAP + 1], sub0[CAP + 1], add1[CAP + 1], sub1[CAP + 1];
+        int na0 = 0, ns0 = 0, na1 = 0, ns1 = 0;
+        edge_list_both(f, old, changed, affected, add0, &na0, add1, &na1);
+        edge_list_both(old, f, changed, affected, sub0, &ns0, sub1, &ns1);
+        pawn_pairs_both(f, changed, add0, &na0, add1, &na1);
+        pawn_pairs_both(old, changed, sub0, &ns0, sub1, &ns1);
+        RowOps ops0 = {add0, sub0, na0, ns0};
+        RowOps ops1 = {add1, sub1, na1, ns1};
+        aux_rows(f->thr[0], old->thr[0], &ops0);
+        aux_rows(f->thr[1], old->thr[1], &ops1);
+    } else {
+        for (int p = 0; p < 2; p++) {
+            if (old && old->view[p] == f->view[p]) {
+                uint32_t add[CAP], sub[CAP];
+                int na = edge_list(f, old, changed, affected, p, add, 0);
+                int ns = edge_list(old, f, changed, affected, p, sub, 0);
+                na = pawn_pairs(f, changed, p, add, na);
+                ns = pawn_pairs(old, changed, p, sub, ns);
+                RowOps ops = {add, sub, na, ns};
+                aux_rows(f->thr[p], old->thr[p], &ops);
+            } else {
+                threats_scratch(f, p);
+            }
         }
     }
     f->ready = true;
@@ -552,28 +675,6 @@ static void activate_scalar(const Frame *f, const Board *b, uint8_t *x) {
             int k = pack_idx(i);
             int l = wrap(ps[k] + th[k]), r = wrap(ps[k + HALF] + th[k + HALF]);
             x[p * HALF + i] = (uint8_t)((clip(l) * clip(r)) >> 9);
-        }
-    }
-}
-
-__attribute__((target("avx2")))
-static void activate_avx2(const Frame *f, const Board *b, uint8_t *x) {
-    const __m256i zero = _mm256_setzero_si256(), cap = _mm256_set1_epi16(255);
-    for (int p = 0; p < 2; p++) {
-        int side = b->side ^ p;
-        const int16_t *ps = f->psqt[side], *th = f->thr[side];
-        for (int i = 0; i < HALF; i += 32) {
-            __m256i l0 = _mm256_add_epi16(_mm256_load_si256((const void *)(ps + i)), _mm256_load_si256((const void *)(th + i)));
-            __m256i l1 = _mm256_add_epi16(_mm256_load_si256((const void *)(ps + i + 16)), _mm256_load_si256((const void *)(th + i + 16)));
-            __m256i r0 = _mm256_add_epi16(_mm256_load_si256((const void *)(ps + i + HALF)), _mm256_load_si256((const void *)(th + i + HALF)));
-            __m256i r1 = _mm256_add_epi16(_mm256_load_si256((const void *)(ps + i + HALF + 16)), _mm256_load_si256((const void *)(th + i + HALF + 16)));
-            l0 = _mm256_slli_epi16(_mm256_min_epi16(_mm256_max_epi16(l0, zero), cap), 7);
-            l1 = _mm256_slli_epi16(_mm256_min_epi16(_mm256_max_epi16(l1, zero), cap), 7);
-            r0 = _mm256_min_epi16(r0, cap);
-            r1 = _mm256_min_epi16(r1, cap);
-            /* (l << 7) * r >> 16 == l * r >> 9; negative right-hand values pack to zero. */
-            __m256i q0 = _mm256_mulhi_epi16(l0, r0), q1 = _mm256_mulhi_epi16(l1, r1);
-            _mm256_store_si256((void *)(x + p * HALF + i), _mm256_packus_epi16(q0, q1));
         }
     }
 }
