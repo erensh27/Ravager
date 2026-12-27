@@ -237,11 +237,13 @@ static void edge_list_both(const Frame *fr, const Frame *other, Bitboard changed
             if (kb0 >= 0) {
                 assert(n0 < CAP && n1 < CAP);
                 uint32_t valid0 = (uint32_t)!(key_dup[a0][v0] && ff0 < tt0);
-                out0[n0] = (uint32_t)kb0 + square_offset[a0][ff0] + rank_of_target(a0, ff0, tt0);
-                n0 += (int)valid0;
+                uint32_t id0 = (uint32_t)kb0 + square_offset[a0][ff0] + rank_of_target(a0, ff0, tt0);
+                out0[n0] = id0;
+                if (valid0) { __builtin_prefetch(aw + (size_t)id0 * WIDTH, 0, 3); n0++; }
                 uint32_t valid1 = (uint32_t)!(key_dup[a1][v1] && ff1 < tt1);
-                out1[n1] = (uint32_t)key_base[a1][v1] + square_offset[a1][ff1] + rank_of_target(a1, ff1, tt1);
-                n1 += (int)valid1;
+                uint32_t id1 = (uint32_t)key_base[a1][v1] + square_offset[a1][ff1] + rank_of_target(a1, ff1, tt1);
+                out1[n1] = id1;
+                if (valid1) { __builtin_prefetch(aw + (size_t)id1 * WIDTH, 0, 3); n1++; }
             }
         }
     }
@@ -269,8 +271,12 @@ static void pawn_pairs_both(const Frame *f, Bitboard changed,
             unsigned v1 = (unsigned)((to ^ fl1) - 8 + (ct ^ 1) * 48);
             unsigned hi1 = a1 > v1 ? a1 : v1, lo1 = a1 < v1 ? a1 : v1;
             assert(n0 < CAP && n1 < CAP);
-            out0[n0++] = hi0 * (hi0 - 1) / 2 + lo0;
-            out1[n1++] = hi1 * (hi1 - 1) / 2 + lo1;
+            uint32_t id0 = hi0 * (hi0 - 1) / 2 + lo0;
+            uint32_t id1 = hi1 * (hi1 - 1) / 2 + lo1;
+            out0[n0++] = id0;
+            out1[n1++] = id1;
+            __builtin_prefetch(aw + (size_t)id0 * WIDTH, 0, 3);
+            __builtin_prefetch(aw + (size_t)id1 * WIDTH, 0, 3);
         }
     }
     *n0p = n0; *n1p = n1;
@@ -299,12 +305,6 @@ static void aux_rows_scalar(int16_t *dst, const int16_t *src, const RowOps *o) {
     for (int r = 0; r < o->nsub; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] - aw[(size_t)o->sub[r] * WIDTH + pack_idx(j)]);
 }
 
-/* Pull the next tile of every touched row toward the core while summing the current one. */
-static inline void prefetch_rows(const char *base, size_t rowbytes, const RowOps *o, size_t off, size_t span) {
-    for (int r = 0; r < o->nadd; r++) { const char *q = base + (size_t)o->add[r] * rowbytes + off; for (size_t k = 0; k < span; k += 64) __builtin_prefetch(q + k, 0, 3); }
-    for (int r = 0; r < o->nsub; r++) { const char *q = base + (size_t)o->sub[r] * rowbytes + off; for (size_t k = 0; k < span; k += 64) __builtin_prefetch(q + k, 0, 3); }
-}
-
 __attribute__((target("avx2")))
 static void psqt_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
     /* Ordinary moves and captures need only one added row. */
@@ -330,6 +330,19 @@ static void psqt_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
         }
         return;
     }
+    if (o->nadd == 2 && o->nsub == 1) {
+        const int16_t *a0 = pw + (size_t)o->add[0] * WIDTH;
+        const int16_t *a1 = pw + (size_t)o->add[1] * WIDTH;
+        const int16_t *s0 = pw + (size_t)o->sub[0] * WIDTH;
+        for (int j = 0; j < WIDTH; j += 16) {
+            v16u16 v = (v16u16)_mm256_load_si256((const void *)(src + j));
+            v = v - (v16u16)_mm256_load_si256((const void *)(s0 + j))
+                  + (v16u16)_mm256_load_si256((const void *)(a0 + j))
+                  + (v16u16)_mm256_load_si256((const void *)(a1 + j));
+            _mm256_store_si256((void *)(dst + j), (__m256i)v);
+        }
+        return;
+    }
     if (o->nadd == 2 && o->nsub == 2) {
         const int16_t *a0 = pw + (size_t)o->add[0] * WIDTH;
         const int16_t *a1 = pw + (size_t)o->add[1] * WIDTH;
@@ -345,9 +358,7 @@ static void psqt_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
         }
         return;
     }
-    prefetch_rows((const char *)pw, WIDTH * 2, o, 0, 256);
     for (int tile = 0; tile < WIDTH; tile += 128) {
-        if (tile + 128 < WIDTH) prefetch_rows((const char *)pw, WIDTH * 2, o, (size_t)(tile + 128) * 2, 256);
         v16u16 v[8];
         for (int k = 0; k < 8; k++) v[k] = (v16u16)_mm256_load_si256((const void *)(src + tile + k * 16));
         for (int r = 0; r < o->nadd; r++) {
@@ -451,6 +462,19 @@ static void psqt_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) 
         }
         return;
     }
+    if (o->nadd == 2 && o->nsub == 1) {
+        const int16_t *a0 = pw + (size_t)o->add[0] * WIDTH;
+        const int16_t *a1 = pw + (size_t)o->add[1] * WIDTH;
+        const int16_t *s0 = pw + (size_t)o->sub[0] * WIDTH;
+        for (int j = 0; j < WIDTH; j += 32) {
+            v32u16 v = (v32u16)_mm512_load_si512(src + j);
+            v = v - (v32u16)_mm512_load_si512(s0 + j)
+                  + (v32u16)_mm512_load_si512(a0 + j)
+                  + (v32u16)_mm512_load_si512(a1 + j);
+            _mm512_store_si512(dst + j, (__m512i)v);
+        }
+        return;
+    }
     if (o->nadd == 2 && o->nsub == 2) {
         const int16_t *a0 = pw + (size_t)o->add[0] * WIDTH;
         const int16_t *a1 = pw + (size_t)o->add[1] * WIDTH;
@@ -466,9 +490,7 @@ static void psqt_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) 
         }
         return;
     }
-    prefetch_rows((const char *)pw, WIDTH * 2, o, 0, 512);
     for (int tile = 0; tile < WIDTH; tile += 256) {
-        if (tile + 256 < WIDTH) prefetch_rows((const char *)pw, WIDTH * 2, o, (size_t)(tile + 256) * 2, 512);
         v32u16 v[8];
         for (int k = 0; k < 8; k++) v[k] = (v32u16)_mm512_load_si512((const void *)(src + tile + k * 32));
         for (int r = 0; r < o->nadd; r++) {
@@ -656,8 +678,8 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
             int na = 0, ns = 0;
             for (uint64_t left = changed; left; left &= left - 1) {
                 int sq = __builtin_ctzll(left), before = old->squares[sq], after = b->piece_on[sq];
-                if (before != EMPTY_SQUARE) sub[ns++] = psqt_index(f->bucket[p], f->view[p], before, sq, p);
-                if (after != EMPTY_SQUARE) add[na++] = psqt_index(f->bucket[p], f->view[p], after, sq, p);
+                if (before != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], before, sq, p); sub[ns++] = id; __builtin_prefetch(pw + (size_t)id * WIDTH, 0, 3); }
+                if (after != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], after, sq, p); add[na++] = id; __builtin_prefetch(pw + (size_t)id * WIDTH, 0, 3); }
             }
             RowOps ops = {add, sub, na, ns};
             psqt_rows(f->psqt[p], old->psqt[p], &ops);
