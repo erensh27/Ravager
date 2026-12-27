@@ -198,7 +198,8 @@ static inline int emit_targets_one(const Frame *fr, int from, int ap, Bitboard t
             assert(n < CAP);
             uint32_t id = (uint32_t)kb + square_offset[a][ff] + rank_of_target(a, ff, tt);
             out[n++] = id;
-            __builtin_prefetch(aw + (size_t)id * WIDTH, 0, 3);
+            const int8_t *q = aw + (size_t)id * WIDTH;
+            __builtin_prefetch(q, 0, 3); __builtin_prefetch(q + 64, 0, 3);
         }
     }
     return n;
@@ -219,11 +220,11 @@ static inline void emit_targets_both(const Frame *fr, int from, int ap, Bitboard
         uint32_t valid0 = (uint32_t)!(key_dup[a0][v0] && ff0 < tt0);
         uint32_t id0 = (uint32_t)kb0 + square_offset[a0][ff0] + rank_of_target(a0, ff0, tt0);
         out0[n0] = id0;
-        if (valid0) { __builtin_prefetch(aw + (size_t)id0 * WIDTH, 0, 3); n0++; }
+        if (valid0) { const int8_t *q = aw + (size_t)id0 * WIDTH; __builtin_prefetch(q, 0, 3); __builtin_prefetch(q + 64, 0, 3); n0++; }
         uint32_t valid1 = (uint32_t)!(key_dup[a1][v1] && ff1 < tt1);
         uint32_t id1 = (uint32_t)key_base[a1][v1] + square_offset[a1][ff1] + rank_of_target(a1, ff1, tt1);
         out1[n1] = id1;
-        if (valid1) { __builtin_prefetch(aw + (size_t)id1 * WIDTH, 0, 3); n1++; }
+        if (valid1) { const int8_t *q = aw + (size_t)id1 * WIDTH; __builtin_prefetch(q, 0, 3); __builtin_prefetch(q + 64, 0, 3); n1++; }
     }
     *n0p = n0; *n1p = n1;
 }
@@ -356,8 +357,9 @@ static void pawn_pairs_both(const Frame *f, Bitboard changed,
             uint32_t id1 = hi1 * (hi1 - 1) / 2 + lo1;
             out0[n0++] = id0;
             out1[n1++] = id1;
-            __builtin_prefetch(aw + (size_t)id0 * WIDTH, 0, 3);
-            __builtin_prefetch(aw + (size_t)id1 * WIDTH, 0, 3);
+            const int8_t *q0 = aw + (size_t)id0 * WIDTH, *q1 = aw + (size_t)id1 * WIDTH;
+            __builtin_prefetch(q0, 0, 3); __builtin_prefetch(q0 + 64, 0, 3);
+            __builtin_prefetch(q1, 0, 3); __builtin_prefetch(q1 + 64, 0, 3);
         }
     }
     *n0p = n0; *n1p = n1;
