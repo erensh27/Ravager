@@ -70,8 +70,8 @@ const char *net_tier = "scalar";
 typedef struct {
     _Alignas(64) int16_t psqt[2][WIDTH];
     _Alignas(64) int16_t thr[2][WIDTH];
-    Bitboard attf[64];      /* attack set of the non-king piece on each square */
-    Bitboard men, pawns;    /* non-king occupancy and pawn occupancy */
+    Bitboard occ, men, pawns;
+    Bitboard wpawns, bpawns, knights, diag, orth;
     uint8_t squares[64], view[2], bucket[2];
     int output[2];
     uint8_t output_mask;
@@ -174,28 +174,142 @@ static inline unsigned psqt_index(int bucket, int view, int piece, int sq, int p
     return (unsigned)(bucket * 704 + c * 384 + t * 64 + (sq ^ view));
 }
 
-/* Threat edges of the attackers in `attackers`, as feature ids for perspective p. */
-static int edge_list(const Frame *fr, const Frame *other, Bitboard changed,
-                     Bitboard attackers, int p, uint32_t *out, int n) {
-    int fl = fr->view[p];
-    for (Bitboard left = attackers & fr->men; left; left &= left - 1) {
-        int from = __builtin_ctzll(left), ap = fr->squares[from];
-        int a = (ap / 6 ^ p) * 6 + ap % 6, ff = from ^ fl;
-        Bitboard targets = fr->attf[from] & fr->men;
-        /* An unchanged attacker/target pair has the same feature in both frames. */
-        if (other && !(changed & (1ULL << from)))
-            targets &= ~(other->attf[from] & other->men & ~changed);
-        for (Bitboard t = targets; t; t &= t - 1) {
-            int to = __builtin_ctzll(t), vp = fr->squares[to];
-            int v = (vp / 6 ^ p) * 6 + vp % 6, tt = to ^ fl;
-            int32_t kb = key_base[a][v];
-            if (kb >= 0 && !(key_dup[a][v] && ff < tt)) {
-                assert(n < CAP);
-                out[n++] = (uint32_t)kb + square_offset[a][ff] + rank_of_target(a, ff, tt);
-            }
+static inline Bitboard slider_attacks(int pt, int sq, Bitboard occ) {
+    if (pt == BISHOP) return bishop_attacks(sq, occ);
+    if (pt == ROOK)   return rook_attacks(sq, occ);
+    return queen_attacks(sq, occ);
+}
+
+static inline Bitboard victim_mask(const Frame *f, int pt) {
+    if (pt == PAWN) return f->knights | (f->orth & ~f->diag);
+    if (pt == BISHOP || pt == ROOK) return f->men & ~(f->diag & f->orth);
+    return f->men;
+}
+
+static inline int emit_targets_one(const Frame *fr, int from, int ap, Bitboard targets,
+                                   int p, int fl, uint32_t *out, int n) {
+    int a = (ap / 6 ^ p) * 6 + ap % 6, ff = from ^ fl;
+    for (Bitboard t = targets; t; t &= t - 1) {
+        int to = __builtin_ctzll(t), vp = fr->squares[to];
+        int v = (vp / 6 ^ p) * 6 + vp % 6, tt = to ^ fl;
+        int32_t kb = key_base[a][v];
+        assert(kb >= 0);
+        if (!(key_dup[a][v] && ff < tt)) {
+            assert(n < CAP);
+            uint32_t id = (uint32_t)kb + square_offset[a][ff] + rank_of_target(a, ff, tt);
+            out[n++] = id;
+            __builtin_prefetch(aw + (size_t)id * WIDTH, 0, 3);
         }
     }
     return n;
+}
+
+static inline void emit_targets_both(const Frame *fr, int from, int ap, Bitboard targets,
+                                     int fl0, int fl1, uint32_t *out0, int *n0p,
+                                     uint32_t *out1, int *n1p) {
+    int a0 = ap, a1 = ap < 6 ? ap + 6 : ap - 6;
+    int ff0 = from ^ fl0, ff1 = from ^ fl1;
+    int n0 = *n0p, n1 = *n1p;
+    for (Bitboard t = targets; t; t &= t - 1) {
+        int to = __builtin_ctzll(t), vp = fr->squares[to];
+        int v0 = vp, v1 = vp < 6 ? vp + 6 : vp - 6;
+        int tt0 = to ^ fl0, tt1 = to ^ fl1;
+        int32_t kb0 = key_base[a0][v0];
+        assert(kb0 >= 0 && n0 < CAP && n1 < CAP);
+        uint32_t valid0 = (uint32_t)!(key_dup[a0][v0] && ff0 < tt0);
+        uint32_t id0 = (uint32_t)kb0 + square_offset[a0][ff0] + rank_of_target(a0, ff0, tt0);
+        out0[n0] = id0;
+        if (valid0) { __builtin_prefetch(aw + (size_t)id0 * WIDTH, 0, 3); n0++; }
+        uint32_t valid1 = (uint32_t)!(key_dup[a1][v1] && ff1 < tt1);
+        uint32_t id1 = (uint32_t)key_base[a1][v1] + square_offset[a1][ff1] + rank_of_target(a1, ff1, tt1);
+        out1[n1] = id1;
+        if (valid1) { __builtin_prefetch(aw + (size_t)id1 * WIDTH, 0, 3); n1++; }
+    }
+    *n0p = n0; *n1p = n1;
+}
+
+static void edge_deltas_one(const Frame *f, const Frame *old, Bitboard changed,
+                            Bitboard affected_u, int p,
+                            uint32_t *add, int *nap, uint32_t *sub, int *nsp) {
+    int fl = f->view[p], na = *nap, ns = *nsp;
+    Bitboard keep_men = f->men & ~changed;
+    Bitboard sliders = f->diag | f->orth;
+    for (Bitboard l = changed; l; l &= l - 1) {
+        int from = __builtin_ctzll(l);
+        Bitboard bit = 1ULL << from;
+        if (f->men & bit) {
+            int ap = f->squares[from];
+            na = emit_targets_one(f, from, ap, attacks(ap, from, f->occ) & victim_mask(f, ap % 6), p, fl, add, na);
+        }
+        if (old->men & bit) {
+            int ap = old->squares[from];
+            ns = emit_targets_one(old, from, ap, attacks(ap, from, old->occ) & victim_mask(old, ap % 6), p, fl, sub, ns);
+        }
+    }
+    for (Bitboard l = affected_u; l; l &= l - 1) {
+        int from = __builtin_ctzll(l);
+        Bitboard bit = 1ULL << from;
+        int ap = f->squares[from], pt = ap % 6;
+        if (!(sliders & bit)) {
+            Bitboard att = (pt == PAWN ? pawn_attack_table[ap / 6][from] : knight_attack_table[from]) & changed;
+            Bitboard add_t = att & victim_mask(f, pt);
+            Bitboard sub_t = att & victim_mask(old, pt);
+            if (add_t) na = emit_targets_one(f, from, ap, add_t, p, fl, add, na);
+            if (sub_t) ns = emit_targets_one(old, from, ap, sub_t, p, fl, sub, ns);
+        } else {
+            Bitboard old_att = slider_attacks(pt, from, old->occ);
+            Bitboard new_att = slider_attacks(pt, from, f->occ);
+            Bitboard add_t = (new_att & f->men & ~(old_att & keep_men)) & victim_mask(f, pt);
+            Bitboard sub_t = (old_att & old->men & ~(new_att & keep_men)) & victim_mask(old, pt);
+            if (add_t) na = emit_targets_one(f, from, ap, add_t, p, fl, add, na);
+            if (sub_t) ns = emit_targets_one(old, from, ap, sub_t, p, fl, sub, ns);
+        }
+    }
+    *nap = na; *nsp = ns;
+}
+
+static void edge_deltas_both(const Frame *f, const Frame *old, Bitboard changed,
+                             Bitboard affected_u,
+                             uint32_t *add0, int *na0p, uint32_t *add1, int *na1p,
+                             uint32_t *sub0, int *ns0p, uint32_t *sub1, int *ns1p) {
+    int fl0 = f->view[0], fl1 = f->view[1];
+    int na0 = *na0p, na1 = *na1p, ns0 = *ns0p, ns1 = *ns1p;
+    Bitboard keep_men = f->men & ~changed;
+    Bitboard sliders = f->diag | f->orth;
+    for (Bitboard l = changed; l; l &= l - 1) {
+        int from = __builtin_ctzll(l);
+        Bitboard bit = 1ULL << from;
+        if (f->men & bit) {
+            int ap = f->squares[from];
+            Bitboard t = attacks(ap, from, f->occ) & victim_mask(f, ap % 6);
+            if (t) emit_targets_both(f, from, ap, t, fl0, fl1, add0, &na0, add1, &na1);
+        }
+        if (old->men & bit) {
+            int ap = old->squares[from];
+            Bitboard t = attacks(ap, from, old->occ) & victim_mask(old, ap % 6);
+            if (t) emit_targets_both(old, from, ap, t, fl0, fl1, sub0, &ns0, sub1, &ns1);
+        }
+    }
+    for (Bitboard l = affected_u; l; l &= l - 1) {
+        int from = __builtin_ctzll(l);
+        Bitboard bit = 1ULL << from;
+        int ap = f->squares[from], pt = ap % 6;
+        if (!(sliders & bit)) {
+            Bitboard att = (pt == PAWN ? pawn_attack_table[ap / 6][from] : knight_attack_table[from]) & changed;
+            Bitboard add_t = att & victim_mask(f, pt);
+            Bitboard sub_t = att & victim_mask(old, pt);
+            if (add_t) emit_targets_both(f, from, ap, add_t, fl0, fl1, add0, &na0, add1, &na1);
+            if (sub_t) emit_targets_both(old, from, ap, sub_t, fl0, fl1, sub0, &ns0, sub1, &ns1);
+        } else {
+            Bitboard old_att = slider_attacks(pt, from, old->occ);
+            Bitboard new_att = slider_attacks(pt, from, f->occ);
+            Bitboard add_t = (new_att & f->men & ~(old_att & keep_men)) & victim_mask(f, pt);
+            Bitboard sub_t = (old_att & old->men & ~(new_att & keep_men)) & victim_mask(old, pt);
+            if (add_t) emit_targets_both(f, from, ap, add_t, fl0, fl1, add0, &na0, add1, &na1);
+            if (sub_t) emit_targets_both(old, from, ap, sub_t, fl0, fl1, sub0, &ns0, sub1, &ns1);
+        }
+    }
+    *na0p = na0; *na1p = na1; *ns0p = ns0; *ns1p = ns1;
 }
 
 static int pawn_pairs(const Frame *f, Bitboard changed, int p, uint32_t *out, int n) {
@@ -215,39 +329,6 @@ static int pawn_pairs(const Frame *f, Bitboard changed, int p, uint32_t *out, in
         }
     }
     return n;
-}
-
-static void edge_list_both(const Frame *fr, const Frame *other, Bitboard changed,
-                           Bitboard attackers, uint32_t *out0, int *n0p,
-                           uint32_t *out1, int *n1p) {
-    int fl0 = fr->view[0], fl1 = fr->view[1];
-    int n0 = *n0p, n1 = *n1p;
-    for (Bitboard left = attackers & fr->men; left; left &= left - 1) {
-        int from = __builtin_ctzll(left), ap = fr->squares[from];
-        int a0 = ap, a1 = ap < 6 ? ap + 6 : ap - 6;
-        int ff0 = from ^ fl0, ff1 = from ^ fl1;
-        Bitboard targets = fr->attf[from] & fr->men;
-        if (other && !(changed & (1ULL << from)))
-            targets &= ~(other->attf[from] & other->men & ~changed);
-        for (Bitboard t = targets; t; t &= t - 1) {
-            int to = __builtin_ctzll(t), vp = fr->squares[to];
-            int v0 = vp, v1 = vp < 6 ? vp + 6 : vp - 6;
-            int tt0 = to ^ fl0, tt1 = to ^ fl1;
-            int32_t kb0 = key_base[a0][v0];
-            if (kb0 >= 0) {
-                assert(n0 < CAP && n1 < CAP);
-                uint32_t valid0 = (uint32_t)!(key_dup[a0][v0] && ff0 < tt0);
-                uint32_t id0 = (uint32_t)kb0 + square_offset[a0][ff0] + rank_of_target(a0, ff0, tt0);
-                out0[n0] = id0;
-                if (valid0) { __builtin_prefetch(aw + (size_t)id0 * WIDTH, 0, 3); n0++; }
-                uint32_t valid1 = (uint32_t)!(key_dup[a1][v1] && ff1 < tt1);
-                uint32_t id1 = (uint32_t)key_base[a1][v1] + square_offset[a1][ff1] + rank_of_target(a1, ff1, tt1);
-                out1[n1] = id1;
-                if (valid1) { __builtin_prefetch(aw + (size_t)id1 * WIDTH, 0, 3); n1++; }
-            }
-        }
-    }
-    *n0p = n0; *n1p = n1;
 }
 
 static void pawn_pairs_both(const Frame *f, Bitboard changed,
@@ -631,7 +712,12 @@ static void psqt_cached(Frame *f, int p) {
 
 static void threats_scratch(Frame *f, int p) {
     uint32_t add[CAP];
-    int n = edge_list(f, NULL, 0, f->men, p, add, 0);
+    int fl = f->view[p], n = 0;
+    for (Bitboard l = f->men; l; l &= l - 1) {
+        int from = __builtin_ctzll(l), ap = f->squares[from];
+        Bitboard t = attacks(ap, from, f->occ) & victim_mask(f, ap % 6);
+        if (t) n = emit_targets_one(f, from, ap, t, p, fl, add, n);
+    }
     n = pawn_pairs(f, f->pawns, p, add, n);
     RowOps ops = {add, NULL, n, 0};
     aux_rows(f->thr[p], zero_acc, &ops);
@@ -639,8 +725,15 @@ static void threats_scratch(Frame *f, int p) {
 
 static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cache) {
     memcpy(f->squares, b->piece_on, 64);
+    f->occ = b->occ_all;
     f->men = b->occ_all & ~(b->pieces[0][KING] | b->pieces[1][KING]);
-    f->pawns = b->pieces[0][PAWN] | b->pieces[1][PAWN];
+    f->wpawns = b->pieces[0][PAWN];
+    f->bpawns = b->pieces[1][PAWN];
+    f->pawns = f->wpawns | f->bpawns;
+    f->knights = b->pieces[0][KNIGHT] | b->pieces[1][KNIGHT];
+    Bitboard queens = b->pieces[0][QUEEN] | b->pieces[1][QUEEN];
+    f->diag = b->pieces[0][BISHOP] | b->pieces[1][BISHOP] | queens;
+    f->orth = b->pieces[0][ROOK] | b->pieces[1][ROOK] | queens;
     for (int p = 0; p < 2; p++) {
         int king = lsb(b->pieces[p][KING]) ^ (p ? 56 : 0), mirror = (king & 7) >= 4 ? 7 : 0;
         f->view[p] = (uint8_t)((p ? 56 : 0) ^ mirror);
@@ -648,27 +741,20 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
     }
 
     uint64_t changed = 0;
-    Bitboard affected = 0;
+    Bitboard affected_u = 0;
     if (old) {
         changed = square_diff(old->squares, b->piece_on);
-        /* Affected attackers: pieces on changed squares, plus pieces whose old attack set touched a
-         * changed square (a ray can only open or close through a square it attacked before). */
-        memcpy(f->attf, old->attf, sizeof f->attf);
-        affected = changed;
-        for (Bitboard l = old->men & ~changed; l; l &= l - 1) {
-            int s = __builtin_ctzll(l);
-            if (old->attf[s] & changed) affected |= 1ULL << s;
+        for (Bitboard c = changed; c; c &= c - 1) {
+            int sq = __builtin_ctzll(c);
+            affected_u |= (knight_attack_table[sq] & old->knights)
+                        | (pawn_attack_table[1][sq] & old->wpawns)
+                        | (pawn_attack_table[0][sq] & old->bpawns);
+            if (bishop_empty_attacks[sq] & old->diag)
+                affected_u |= bishop_attacks(sq, old->occ) & old->diag;
+            if (rook_empty_attacks[sq] & old->orth)
+                affected_u |= rook_attacks(sq, old->occ) & old->orth;
         }
-        for (Bitboard l = affected; l; l &= l - 1) {
-            int s = __builtin_ctzll(l), ap = b->piece_on[s];
-            f->attf[s] = (ap == EMPTY_SQUARE || ap % 6 == KING) ? 0 : attacks(ap, s, b->occ_all);
-        }
-    } else {
-        memset(f->attf, 0, sizeof f->attf);
-        for (Bitboard l = f->men; l; l &= l - 1) {
-            int s = __builtin_ctzll(l);
-            f->attf[s] = attacks(b->piece_on[s], s, b->occ_all);
-        }
+        affected_u &= ~changed;
     }
 
     /* Piece-square part. */
@@ -694,8 +780,7 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
     if (old && old->view[0] == f->view[0] && old->view[1] == f->view[1]) {
         uint32_t add0[CAP + 1], sub0[CAP + 1], add1[CAP + 1], sub1[CAP + 1];
         int na0 = 0, ns0 = 0, na1 = 0, ns1 = 0;
-        edge_list_both(f, old, changed, affected, add0, &na0, add1, &na1);
-        edge_list_both(old, f, changed, affected, sub0, &ns0, sub1, &ns1);
+        edge_deltas_both(f, old, changed, affected_u, add0, &na0, add1, &na1, sub0, &ns0, sub1, &ns1);
         pawn_pairs_both(f, changed, add0, &na0, add1, &na1);
         pawn_pairs_both(old, changed, sub0, &ns0, sub1, &ns1);
         RowOps ops0 = {add0, sub0, na0, ns0};
@@ -706,8 +791,8 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
         for (int p = 0; p < 2; p++) {
             if (old && old->view[p] == f->view[p]) {
                 uint32_t add[CAP], sub[CAP];
-                int na = edge_list(f, old, changed, affected, p, add, 0);
-                int ns = edge_list(old, f, changed, affected, p, sub, 0);
+                int na = 0, ns = 0;
+                edge_deltas_one(f, old, changed, affected_u, p, add, &na, sub, &ns);
                 na = pawn_pairs(f, changed, p, add, na);
                 ns = pawn_pairs(old, changed, p, sub, ns);
                 RowOps ops = {add, sub, na, ns};
