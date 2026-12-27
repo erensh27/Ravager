@@ -109,7 +109,7 @@ static uint8_t key_dup[12][12];
 static inline int16_t wrap(int v) { return (int16_t)(uint16_t)v; }
 static inline int clip(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
-static Bitboard attacks(int piece, int sq, Bitboard occ) {
+static inline Bitboard attacks(int piece, int sq, Bitboard occ) {
     switch (piece % 6) {
         case PAWN:   return pawn_attack_table[piece / 6][sq];
         case KNIGHT: return knight_attack_table[sq];
@@ -295,8 +295,8 @@ static void psqt_rows_scalar(int16_t *dst, const int16_t *src, const RowOps *o) 
 }
 static void aux_rows_scalar(int16_t *dst, const int16_t *src, const RowOps *o) {
     if (dst != src) memcpy(dst, src, WIDTH * sizeof(int16_t));
-    for (int r = 0; r < o->nadd; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] + aw[(size_t)o->add[r] * WIDTH + j]);
-    for (int r = 0; r < o->nsub; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] - aw[(size_t)o->sub[r] * WIDTH + j]);
+    for (int r = 0; r < o->nadd; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] + aw[(size_t)o->add[r] * WIDTH + pack_idx(j)]);
+    for (int r = 0; r < o->nsub; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] - aw[(size_t)o->sub[r] * WIDTH + pack_idx(j)]);
 }
 
 /* Pull the next tile of every touched row toward the core while summing the current one. */
@@ -364,22 +364,66 @@ static void psqt_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
 
 __attribute__((target("avx2")))
 static void aux_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
-    if (!o->nadd && !o->nsub) {
+    const int na = o->nadd, ns = o->nsub;
+    if (!na && !ns) {
         if (dst != src) memcpy(dst, src, WIDTH * sizeof(int16_t));
         return;
     }
+    const __m256i ones = _mm256_set1_epi8(1);
+    const __m256i bias = _mm256_set1_epi8((char)-128);
+    const __m256i signs = _mm256_set1_epi16((short)-255);  /* bytes {+1, -1} */
     for (int tile = 0; tile < WIDTH; tile += 128) {
         v16u16 v[8];
         for (int k = 0; k < 8; k++) v[k] = (v16u16)_mm256_load_si256((const void *)(src + tile + k * 16));
-        for (int r = 0; r < o->nadd; r++) {
-            const int8_t *row = aw + (size_t)o->add[r] * WIDTH + tile;
-            for (int k = 0; k < 8; k++)
-                v[k] += (v16u16)_mm256_cvtepi8_epi16(_mm_load_si128((const void *)(row + k * 16)));
+        int ia = 0, is = 0;
+        for (; ia + 1 < na; ia += 2) {
+            const int8_t *r0 = aw + (size_t)o->add[ia] * WIDTH + tile;
+            const int8_t *r1 = aw + (size_t)o->add[ia + 1] * WIDTH + tile;
+            for (int k = 0; k < 4; k++) {
+                __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
+                __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
+                __asm__("" : "+x"(w0), "+x"(w1));  /* keep single 256-bit load per row */
+                v[2 * k]     += (v16u16)_mm256_maddubs_epi16(ones, _mm256_unpacklo_epi8(w0, w1));
+                v[2 * k + 1] += (v16u16)_mm256_maddubs_epi16(ones, _mm256_unpackhi_epi8(w0, w1));
+            }
         }
-        for (int r = 0; r < o->nsub; r++) {
-            const int8_t *row = aw + (size_t)o->sub[r] * WIDTH + tile;
-            for (int k = 0; k < 8; k++)
-                v[k] -= (v16u16)_mm256_cvtepi8_epi16(_mm_load_si128((const void *)(row + k * 16)));
+        for (; is + 1 < ns; is += 2) {
+            const int8_t *r0 = aw + (size_t)o->sub[is] * WIDTH + tile;
+            const int8_t *r1 = aw + (size_t)o->sub[is + 1] * WIDTH + tile;
+            for (int k = 0; k < 4; k++) {
+                __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
+                __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
+                __asm__("" : "+x"(w0), "+x"(w1));
+                v[2 * k]     -= (v16u16)_mm256_maddubs_epi16(ones, _mm256_unpacklo_epi8(w0, w1));
+                v[2 * k + 1] -= (v16u16)_mm256_maddubs_epi16(ones, _mm256_unpackhi_epi8(w0, w1));
+            }
+        }
+        if (ia < na && is < ns) {
+            const int8_t *ra = aw + (size_t)o->add[ia] * WIDTH + tile;
+            const int8_t *rs = aw + (size_t)o->sub[is] * WIDTH + tile;
+            for (int k = 0; k < 4; k++) {
+                __m256i ua = _mm256_xor_si256(_mm256_load_si256((const void *)(ra + k * 32)), bias);
+                __m256i us = _mm256_xor_si256(_mm256_load_si256((const void *)(rs + k * 32)), bias);
+                __asm__("" : "+x"(ua), "+x"(us));
+                v[2 * k]     += (v16u16)_mm256_maddubs_epi16(_mm256_unpacklo_epi8(ua, us), signs);
+                v[2 * k + 1] += (v16u16)_mm256_maddubs_epi16(_mm256_unpackhi_epi8(ua, us), signs);
+            }
+        } else if (ia < na) {
+            const int8_t *r0 = aw + (size_t)o->add[ia] * WIDTH + tile;
+            for (int k = 0; k < 4; k++) {
+                __m256i w = _mm256_load_si256((const void *)(r0 + k * 32));
+                __asm__("" : "+x"(w));
+                v[2 * k]     += (v16u16)_mm256_srai_epi16(_mm256_unpacklo_epi8(w, w), 8);
+                v[2 * k + 1] += (v16u16)_mm256_srai_epi16(_mm256_unpackhi_epi8(w, w), 8);
+            }
+        } else if (is < ns) {
+            const int8_t *r0 = aw + (size_t)o->sub[is] * WIDTH + tile;
+            for (int k = 0; k < 4; k++) {
+                __m256i w = _mm256_load_si256((const void *)(r0 + k * 32));
+                __asm__("" : "+x"(w));
+                v[2 * k]     -= (v16u16)_mm256_srai_epi16(_mm256_unpacklo_epi8(w, w), 8);
+                v[2 * k + 1] -= (v16u16)_mm256_srai_epi16(_mm256_unpackhi_epi8(w, w), 8);
+            }
         }
         for (int k = 0; k < 8; k++) _mm256_store_si256((void *)(dst + tile + k * 16), (__m256i)v[k]);
     }
@@ -441,24 +485,78 @@ static void psqt_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) 
 
 __attribute__((target("avx512f,avx512bw")))
 static void aux_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) {
-    if (!o->nadd && !o->nsub) {
+    const int na = o->nadd, ns = o->nsub;
+    if (!na && !ns) {
         if (dst != src) memcpy(dst, src, WIDTH * sizeof(int16_t));
         return;
     }
+    const __m512i ones = _mm512_set1_epi8(1);
+    const __m512i bias = _mm512_set1_epi8((char)-128);
+    const __m512i signs = _mm512_set1_epi16((short)-255);  /* bytes {+1, -1} */
     for (int tile = 0; tile < WIDTH; tile += 512) {
         v32u16 v[16];
-        for (int k = 0; k < 16; k++) v[k] = (v32u16)_mm512_load_si512((const void *)(src + tile + k * 32));
-        for (int r = 0; r < o->nadd; r++) {
-            const int8_t *row = aw + (size_t)o->add[r] * WIDTH + tile;
-            for (int k = 0; k < 16; k++)
-                v[k] += (v32u16)_mm512_cvtepi8_epi16(_mm256_load_si256((const void *)(row + k * 32)));
+        /* Re-pair adjacent 256-bit halves so unpacklo/hi_epi8 lands in place. */
+        for (int k = 0; k < 8; k++) {
+            __m512i a = _mm512_load_si512((const void *)(src + tile + k * 64));
+            __m512i b = _mm512_load_si512((const void *)(src + tile + k * 64 + 32));
+            v[2 * k]     = (v32u16)_mm512_shuffle_i64x2(a, b, 0x44);
+            v[2 * k + 1] = (v32u16)_mm512_shuffle_i64x2(a, b, 0xEE);
         }
-        for (int r = 0; r < o->nsub; r++) {
-            const int8_t *row = aw + (size_t)o->sub[r] * WIDTH + tile;
-            for (int k = 0; k < 16; k++)
-                v[k] -= (v32u16)_mm512_cvtepi8_epi16(_mm256_load_si256((const void *)(row + k * 32)));
+        int ia = 0, is = 0;
+        for (; ia + 1 < na; ia += 2) {
+            const int8_t *r0 = aw + (size_t)o->add[ia] * WIDTH + tile;
+            const int8_t *r1 = aw + (size_t)o->add[ia + 1] * WIDTH + tile;
+            for (int k = 0; k < 8; k++) {
+                __m512i w0 = _mm512_load_si512((const void *)(r0 + k * 64));
+                __m512i w1 = _mm512_load_si512((const void *)(r1 + k * 64));
+                __asm__("" : "+v"(w0), "+v"(w1));
+                v[2 * k]     += (v32u16)_mm512_maddubs_epi16(ones, _mm512_unpacklo_epi8(w0, w1));
+                v[2 * k + 1] += (v32u16)_mm512_maddubs_epi16(ones, _mm512_unpackhi_epi8(w0, w1));
+            }
         }
-        for (int k = 0; k < 16; k++) _mm512_store_si512((void *)(dst + tile + k * 32), (__m512i)v[k]);
+        for (; is + 1 < ns; is += 2) {
+            const int8_t *r0 = aw + (size_t)o->sub[is] * WIDTH + tile;
+            const int8_t *r1 = aw + (size_t)o->sub[is + 1] * WIDTH + tile;
+            for (int k = 0; k < 8; k++) {
+                __m512i w0 = _mm512_load_si512((const void *)(r0 + k * 64));
+                __m512i w1 = _mm512_load_si512((const void *)(r1 + k * 64));
+                __asm__("" : "+v"(w0), "+v"(w1));
+                v[2 * k]     -= (v32u16)_mm512_maddubs_epi16(ones, _mm512_unpacklo_epi8(w0, w1));
+                v[2 * k + 1] -= (v32u16)_mm512_maddubs_epi16(ones, _mm512_unpackhi_epi8(w0, w1));
+            }
+        }
+        if (ia < na && is < ns) {
+            const int8_t *ra = aw + (size_t)o->add[ia] * WIDTH + tile;
+            const int8_t *rs = aw + (size_t)o->sub[is] * WIDTH + tile;
+            for (int k = 0; k < 8; k++) {
+                __m512i ua = _mm512_xor_si512(_mm512_load_si512((const void *)(ra + k * 64)), bias);
+                __m512i us = _mm512_xor_si512(_mm512_load_si512((const void *)(rs + k * 64)), bias);
+                __asm__("" : "+v"(ua), "+v"(us));
+                v[2 * k]     += (v32u16)_mm512_maddubs_epi16(_mm512_unpacklo_epi8(ua, us), signs);
+                v[2 * k + 1] += (v32u16)_mm512_maddubs_epi16(_mm512_unpackhi_epi8(ua, us), signs);
+            }
+        } else if (ia < na) {
+            const int8_t *r0 = aw + (size_t)o->add[ia] * WIDTH + tile;
+            for (int k = 0; k < 8; k++) {
+                __m512i w = _mm512_load_si512((const void *)(r0 + k * 64));
+                __asm__("" : "+v"(w));
+                v[2 * k]     += (v32u16)_mm512_srai_epi16(_mm512_unpacklo_epi8(w, w), 8);
+                v[2 * k + 1] += (v32u16)_mm512_srai_epi16(_mm512_unpackhi_epi8(w, w), 8);
+            }
+        } else if (is < ns) {
+            const int8_t *r0 = aw + (size_t)o->sub[is] * WIDTH + tile;
+            for (int k = 0; k < 8; k++) {
+                __m512i w = _mm512_load_si512((const void *)(r0 + k * 64));
+                __asm__("" : "+v"(w));
+                v[2 * k]     -= (v32u16)_mm512_srai_epi16(_mm512_unpacklo_epi8(w, w), 8);
+                v[2 * k + 1] -= (v32u16)_mm512_srai_epi16(_mm512_unpackhi_epi8(w, w), 8);
+            }
+        }
+        for (int k = 0; k < 8; k++) {
+            __m512i a = (__m512i)v[2 * k], b = (__m512i)v[2 * k + 1];
+            _mm512_store_si512((void *)(dst + tile + k * 64),      _mm512_shuffle_i64x2(a, b, 0x44));
+            _mm512_store_si512((void *)(dst + tile + k * 64 + 32), _mm512_shuffle_i64x2(a, b, 0xEE));
+        }
     }
 }
 
@@ -1014,7 +1112,7 @@ bool net_load(const unsigned char *bytes, size_t count) {
     for (size_t r = 0; r < AUX; r++) {
         const int8_t *src = (const int8_t *)bytes + r * WIDTH;
         int8_t *dst = (int8_t *)fresh + r * WIDTH;
-        for (int j = 0; j < WIDTH; j++) dst[j] = src[col[pack_idx(j)]];
+        for (int j = 0; j < WIDTH; j++) dst[j] = src[col[j]];
     }
     for (size_t r = 0; r < PSQT + 1; r++) {   /* piece-square rows and the bias row */
         int16_t src[WIDTH], dst[WIDTH];
