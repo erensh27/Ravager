@@ -199,6 +199,17 @@ bool is_in_check(const Board *b, int side);
 Bitboard all_attackers_to(const Board *b, int sq, Bitboard occ);
 bool see_ge(const Board *b, Move m, int threshold); /* SEE >= threshold */
 extern const int see_values[7];
+extern uint64_t zobrist_piece[2][6][64];
+extern uint64_t zobrist_side;
+static inline uint64_t board_hash_after(const Board *b, Move m) {
+    uint64_t h = b->hash ^ zobrist_side;
+    int from = move_from(m), to = move_to(m), side = b->side;
+    int p = b->piece_on[from] % 6;
+    h ^= zobrist_piece[side][p][from] ^ zobrist_piece[side][p][to];
+    int cap = b->piece_on[to];
+    if (cap != EMPTY_SQUARE) h ^= zobrist_piece[side ^ 1][cap % 6][to];
+    return h;
+}
 void board_update_check_info(Board *b);
 int  board_game_phase(const Board *b);
 void board_compute_psqt(const Board *b, int32_t psqt[2][2], int *phase);

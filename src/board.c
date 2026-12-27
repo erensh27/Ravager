@@ -3,10 +3,10 @@
 #include "bitboard.h"
 #include "params.h"
 
-static uint64_t zobrist_piece[2][6][64];
+uint64_t zobrist_piece[2][6][64];
 static uint64_t zobrist_ep[8];
 static uint64_t zobrist_castling[16];
-static uint64_t zobrist_side;
+uint64_t zobrist_side;
 
 bool uci_chess960 = false;
 

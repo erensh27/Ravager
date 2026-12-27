@@ -744,9 +744,9 @@ static inline void do_move(ThreadData *t, Stack *ss, Move m, bool tactical) {
     ss->tactical = tactical;
     ss->cont = &t->cont[b->checkers != 0][tactical][piece][ss->to];
     ss->reduction = 0;
+    tt_prefetch(board_hash_after(b, m));
     nnue_push_move(b, m);
     make_move(b, m);
-    tt_prefetch(b->hash);
     t->keys[t->key_root + ss->ply + 1] = b->hash;
     (ss + 1)->plies_from_null = ss->plies_from_null + 1;
     (ss + 1)->critical_ply = ss->critical_ply;
