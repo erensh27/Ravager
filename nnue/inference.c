@@ -871,6 +871,42 @@ static int finish_avx2(const int32_t *s, int bucket) {
     return (int)((_mm_cvtss_f32(t) + b3[bucket]) * 240.0f);
 }
 
+/* 16-lane float head; the FMA and reduction order match finish_scalar exactly. */
+__attribute__((target("avx512f,avx512bw,avx2,fma")))
+static int finish_avx512(const int32_t *s, int bucket) {
+    __m512 zero = _mm512_setzero_ps(), three = _mm512_set1_ps(3.0f), six = _mm512_set1_ps(6.0f),
+           inv = _mm512_set1_ps(1.0f / 6.0f), scale = _mm512_set1_ps(512.0f / (255.0f * 255.0f * 64.0f));
+    __m512 x0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(s)), scale, _mm512_load_ps(b1[bucket]));
+    __m512 x1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(s + 16)), scale, _mm512_load_ps(b1[bucket] + 16));
+    x0 = _mm512_mul_ps(_mm512_mul_ps(x0, _mm512_min_ps(_mm512_max_ps(_mm512_add_ps(x0, three), zero), six)), inv);
+    x1 = _mm512_mul_ps(_mm512_mul_ps(x1, _mm512_min_ps(_mm512_max_ps(_mm512_add_ps(x1, three), zero), six)), inv);
+    _Alignas(64) float xf[32];
+    _mm512_store_ps(xf, x0);
+    _mm512_store_ps(xf + 16, x1);
+    __m512 z0 = _mm512_load_ps(b2[bucket]);
+    __m512 z1 = _mm512_load_ps(b2[bucket] + 16);
+    __m512 z2 = _mm512_load_ps(b2[bucket] + 32);
+    __m512 z3 = _mm512_load_ps(b2[bucket] + 48);
+    for (int i = 0; i < 32; i++) {
+        __m512 v = _mm512_set1_ps(xf[i]);
+        const float *w = w2[bucket][i];
+        z0 = _mm512_fmadd_ps(v, _mm512_load_ps(w), z0);
+        z1 = _mm512_fmadd_ps(v, _mm512_load_ps(w + 16), z1);
+        z2 = _mm512_fmadd_ps(v, _mm512_load_ps(w + 32), z2);
+        z3 = _mm512_fmadd_ps(v, _mm512_load_ps(w + 48), z3);
+    }
+    __m512 sw0 = _mm512_mul_ps(_mm512_mul_ps(z0, _mm512_min_ps(_mm512_max_ps(_mm512_add_ps(z0, three), zero), six)), inv);
+    __m512 sw1 = _mm512_mul_ps(_mm512_mul_ps(z1, _mm512_min_ps(_mm512_max_ps(_mm512_add_ps(z1, three), zero), six)), inv);
+    __m512 h0 = _mm512_add_ps(_mm512_mul_ps(sw0, z2), x0);
+    __m512 h1 = _mm512_add_ps(_mm512_mul_ps(sw1, z3), x1);
+    __m512 sum16 = _mm512_fmadd_ps(h1, _mm512_load_ps(w3[bucket] + 16), _mm512_mul_ps(h0, _mm512_load_ps(w3[bucket])));
+    __m256 total = _mm256_add_ps(_mm512_castps512_ps256(sum16), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(sum16), 1)));
+    __m128 t = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
+    t = _mm_add_ps(t, _mm_movehl_ps(t, t));
+    t = _mm_add_ss(t, _mm_shuffle_ps(t, t, 1));
+    return (int)((_mm_cvtss_f32(t) + b3[bucket]) * 240.0f);
+}
+
 static inline int output_bucket(const Board *b) { return (popcount(b->occ_all) - 2) / 4; }
 
 /* Pairwise CReLU product of the summed accumulators, stm half first. */
@@ -1177,7 +1213,7 @@ static int forward_vnni(const Frame *f, const Board *b) {
     _Alignas(64) int32_t sums[32];
     _mm512_store_si512(sums, _mm512_add_epi32(lo0, lo1));
     _mm512_store_si512(sums + 16, _mm512_add_epi32(hi0, hi1));
-    return finish_avx2(sums, bucket);
+    return finish_avx512(sums, bucket);
 }
 
 static int (*forward)(const Frame *, const Board *) = forward_scalar;
