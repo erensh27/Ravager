@@ -478,6 +478,7 @@ bool move_gives_check(const Board *b, Move m) {
     if (piece_attacks(pt, side, to, occ) & (1ULL << eksq)) return true;
     /* Discovered check by a slider behind the moved piece. */
     Bitboard rq = (b->pieces[side][ROOK] | b->pieces[side][QUEEN]) & ~(1ULL << from);
+    if ((rook_empty_attacks[eksq] & rq) && (rook_attacks(eksq, occ) & rq)) return true;
     Bitboard bq = (b->pieces[side][BISHOP] | b->pieces[side][QUEEN]) & ~(1ULL << from);
-    return ((rook_attacks(eksq, occ) & rq) | (bishop_attacks(eksq, occ) & bq)) != 0;
+    return (bishop_empty_attacks[eksq] & bq) && (bishop_attacks(eksq, occ) & bq);
 }

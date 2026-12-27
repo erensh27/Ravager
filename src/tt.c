@@ -41,12 +41,12 @@ _Static_assert(ATOMIC_SHORT_LOCK_FREE == 2 && ATOMIC_CHAR_LOCK_FREE == 2, "lock-
 #define GEN_STEP  8
 #define GEN_CYCLE 256
 
-static TTBucket *table = NULL;
-static uint64_t bucket_count = 0;
+void    *tt_table = NULL;
+uint64_t tt_bucket_count = 0;
 static uint8_t generation = 0;
 
 static inline TTBucket *bucket_of(uint64_t hash) {
-    return &table[(uint64_t)(((__uint128_t)hash * bucket_count) >> 64)];
+    return &((TTBucket *)tt_table)[(uint64_t)(((__uint128_t)hash * tt_bucket_count) >> 64)];
 }
 
 bool tt_alloc(int mb) {
@@ -56,7 +56,7 @@ bool tt_alloc(int mb) {
     size_t align = bytes >= ((size_t)2 << 20) ? ((size_t)2 << 20) : 64;
     TTBucket *fresh = rv_aligned_alloc(align, count * sizeof(TTBucket));
     if (!fresh) {
-        if (table) return false;   /* keep the old table */
+        if (tt_table) return false;   /* keep the old table */
         fprintf(stderr, "info string TT allocation failed\n");
         exit(1);
     }
@@ -64,21 +64,21 @@ bool tt_alloc(int mb) {
     if (align == ((size_t)2 << 20))
         madvise(fresh, count * sizeof(TTBucket), MADV_HUGEPAGE);
 #endif
-    rv_aligned_free(table);
-    table = fresh;
-    bucket_count = count;
+    rv_aligned_free(tt_table);
+    tt_table = fresh;
+    tt_bucket_count = count;
     tt_clear();
 #ifdef __linux__
     if (align == ((size_t)2 << 20))
-        (void)madvise(table, count * sizeof(TTBucket), MADV_COLLAPSE);
+        (void)madvise(tt_table, count * sizeof(TTBucket), MADV_COLLAPSE);
 #endif
     return true;
 }
 
 void tt_clear(void) {
     /* Allocation and clearing happen only while every search worker is idle. */
-    if (table && bucket_count)
-        memset(table, 0, bucket_count * sizeof(TTBucket));
+    if (tt_table && tt_bucket_count)
+        memset(tt_table, 0, tt_bucket_count * sizeof(TTBucket));
     generation = 0;
 }
 
@@ -103,8 +103,11 @@ static inline int score_from_tt(int score, int ply, int rule50) {
 }
 
 /* Age in generations, robust to wraparound. */
+static inline int age_from_gb(int genbound) {
+    return ((GEN_CYCLE + generation - genbound) & 0xF8) / GEN_STEP;
+}
 static inline int age_of(const TTEntry *e) {
-    return ((GEN_CYCLE + generation - TT_READ(e->genbound)) & 0xF8) / GEN_STEP;
+    return age_from_gb(TT_READ(e->genbound));
 }
 
 bool tt_probe(uint64_t hash, int ply, int rule50, TTHit *hit) {
@@ -115,11 +118,11 @@ bool tt_probe(uint64_t hash, int ply, int rule50, TTHit *hit) {
         if (TT_READ(e->key) != key) continue;
         int depth = TT_READ(e->depth);
         if (!depth) continue;
+        int genbound = TT_READ(e->genbound);
         hit->move  = TT_READ(e->move);
         hit->score = score_from_tt(TT_READ(e->score), ply, rule50);
         hit->eval  = TT_READ(e->eval);
         hit->depth = depth - 1;
-        int genbound = TT_READ(e->genbound);
         hit->bound = genbound & 3;
         hit->pv    = (genbound >> 2) & 1;
         if (TT_READ(e->key) != key) continue;
@@ -133,18 +136,38 @@ void tt_store(uint64_t hash, int ply, Move move, int score, int eval,
     TTBucket *bucket = bucket_of(hash);
     uint16_t key = (uint16_t)hash;
     TTEntry *slot = &bucket->entry[0];
-    for (int i = 0; i < BUCKET_SIZE; i++) {
-        TTEntry *e = &bucket->entry[i];
-        if (!TT_READ(e->depth) || TT_READ(e->key) == key) { slot = e; break; }
-        /* Replace the shallowest, oldest entry. */
-        if ((int)TT_READ(e->depth) - 4 * age_of(e) < (int)TT_READ(slot->depth) - 4 * age_of(slot)) slot = e;
+    int slot_depth = TT_READ(slot->depth);
+    int slot_age = age_of(slot);
+    bool same = false;
+    if (!slot_depth || TT_READ(slot->key) == key) {
+        same = slot_depth && TT_READ(slot->key) == key;
+    } else {
+        int slot_val = slot_depth - 4 * slot_age;
+        for (int i = 1; i < BUCKET_SIZE; i++) {
+            TTEntry *e = &bucket->entry[i];
+            int ed = TT_READ(e->depth);
+            if (!ed || TT_READ(e->key) == key) {
+                slot = e;
+                slot_depth = ed;
+                slot_age = age_of(e);
+                same = ed != 0;
+                break;
+            }
+            int ea = age_of(e);
+            int ev = ed - 4 * ea;
+            if (ev < slot_val) {
+                slot = e;
+                slot_depth = ed;
+                slot_age = ea;
+                slot_val = ev;
+            }
+        }
     }
     if (depth < 0) depth = 0;
     if (depth > 250) depth = 250;
-    bool same = TT_READ(slot->depth) && TT_READ(slot->key) == key;
     if (move != NO_MOVE || !same) TT_WRITE(slot->move, move);
     /* Keep a deeper same-position entry unless the new one is exact. */
-    if (same && bound != BOUND_EXACT && depth + 4 + 2 * pv <= TT_READ(slot->depth) - 1 && age_of(slot) == 0)
+    if (same && bound != BOUND_EXACT && depth + 4 + 2 * pv <= slot_depth - 1 && slot_age == 0)
         return;
     TT_WRITE(slot->key, key);
     TT_WRITE(slot->score, (int16_t)score_to_tt(score, ply));
@@ -175,16 +198,13 @@ bool tt_decay_depth(uint64_t hash, int expected_depth, int expected_bound) {
     return false;
 }
 
-void tt_prefetch(uint64_t hash) {
-    if (table) __builtin_prefetch(bucket_of(hash));
-}
-
 int tt_hashfull(void) {
-    if (!table) return 0;
-    int count = 0, samples = bucket_count < 1000 ? (int)bucket_count : 1000;
+    if (!tt_table) return 0;
+    int count = 0, samples = tt_bucket_count < 1000 ? (int)tt_bucket_count : 1000;
+    TTBucket *tbl = (TTBucket *)tt_table;
     for (int i = 0; i < samples; i++)
         for (int j = 0; j < BUCKET_SIZE; j++) {
-            const TTEntry *e = &table[i].entry[j];
+            const TTEntry *e = &tbl[i].entry[j];
             if (TT_READ(e->depth) && age_of(e) == 0) count++;
         }
     return count * 1000 / (samples * BUCKET_SIZE);

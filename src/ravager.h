@@ -151,9 +151,6 @@ typedef struct {
     Bitboard occupancy[2];
     Bitboard occ_all;
     uint8_t  piece_on[64];     /* color*6 + type, 12 = empty */
-    uint8_t  color_on[64];
-    int32_t  psqt[2][2];       /* incremental material+PST: [color][MG|EG] */
-    int16_t  game_phase;       /* incremental game phase (max 24) */
     int      side;
     uint8_t  castling_rights;
     uint8_t  ep_square;
@@ -202,6 +199,8 @@ Bitboard all_attackers_to(const Board *b, int sq, Bitboard occ);
 bool see_ge(const Board *b, Move m, int threshold); /* SEE >= threshold */
 extern const int see_values[7];
 void board_update_check_info(Board *b);
+int  board_game_phase(const Board *b);
+void board_compute_psqt(const Board *b, int32_t psqt[2][2], int *phase);
 bool board_upcoming_repetition(const Board *b, const uint64_t *keys, int idx, int span);
 int  evaluate(Board *b);
 void board_init_all(void);   /* init every table */
