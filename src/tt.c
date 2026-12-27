@@ -12,6 +12,9 @@
 #include <stdatomic.h>
 #ifdef __linux__
 #include <sys/mman.h>
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
 #endif
 
 typedef struct {
@@ -58,27 +61,24 @@ bool tt_alloc(int mb) {
         exit(1);
     }
 #ifdef __linux__
-    madvise(fresh, count * sizeof(TTBucket), MADV_HUGEPAGE);
+    if (align == ((size_t)2 << 20))
+        madvise(fresh, count * sizeof(TTBucket), MADV_HUGEPAGE);
 #endif
     rv_aligned_free(table);
     table = fresh;
     bucket_count = count;
     tt_clear();
+#ifdef __linux__
+    if (align == ((size_t)2 << 20))
+        (void)madvise(table, count * sizeof(TTBucket), MADV_COLLAPSE);
+#endif
     return true;
 }
 
 void tt_clear(void) {
     /* Allocation and clearing happen only while every search worker is idle. */
-    for (uint64_t i = 0; i < bucket_count; i++)
-        for (int j = 0; j < BUCKET_SIZE; j++) {
-            TTEntry *e = &table[i].entry[j];
-            atomic_init(&e->key, 0);
-            atomic_init(&e->move, 0);
-            atomic_init(&e->score, 0);
-            atomic_init(&e->eval, 0);
-            atomic_init(&e->depth, 0);
-            atomic_init(&e->genbound, 0);
-        }
+    if (table && bucket_count)
+        memset(table, 0, bucket_count * sizeof(TTBucket));
     generation = 0;
 }
 

@@ -30,6 +30,9 @@
 #include <string.h>
 #ifdef __linux__
 #include <sys/mman.h>
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
 #endif
 
 #define WIDTH 1024
@@ -704,6 +707,9 @@ bool net_load(const unsigned char *bytes, size_t count) {
     if (!fresh) return false;
 #ifdef __linux__
     madvise(fresh, size, MADV_HUGEPAGE);   /* the weights are read at random: avoid TLB misses */
+    for (size_t off = 0; off < size; off += page)
+        ((volatile unsigned char *)fresh)[off] = 0;
+    (void)madvise(fresh, size, MADV_COLLAPSE);
 #endif
     /* Feature columns are stored in neuron_order: column j holds neuron order[j]. */
     bool permute = valid_order();
@@ -723,6 +729,9 @@ bool net_load(const unsigned char *bytes, size_t count) {
         for (int j = 0; j < WIDTH; j++) dst[j] = src[col[j]];
         memcpy(fresh + AUX_BYTES + r * WIDTH * 2, dst, sizeof dst);
     }
+#ifdef __linux__
+    (void)mlock(fresh, size);              /* best-effort pin if RLIMIT_MEMLOCK permits */
+#endif
     for (int bucket = 0; bucket < 8; bucket++) {
         for (int i = 0; i < WIDTH; i++)
             for (int j = 0; j < 32; j++)
@@ -733,6 +742,9 @@ bool net_load(const unsigned char *bytes, size_t count) {
         for (int i = 0; i < 32; i++) memcpy(&w3[bucket][i], bytes + L3_OFFSET + (i * 8 + bucket) * 4, 4);
         memcpy(&b3[bucket], bytes + L3B_OFFSET + bucket * 4, 4);
     }
+#ifdef __linux__
+    if (data && data_size) (void)munlock(data, data_size);
+#endif
     rv_aligned_free(data);
     data = fresh;
     data_size = size;
