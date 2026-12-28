@@ -109,7 +109,7 @@ static void board_to_fen(const Board *b, char *out) {
             if (b->piece_on[sq] == EMPTY_SQUARE) { empty++; continue; }
             if (empty) { *o++ = (char)('0' + empty); empty = 0; }
             char c = "PNBRQK"[b->piece_on[sq] % 6];
-            if (b->color_on[sq] == BLACK) c = (char)(c + 32);
+            if (b->piece_on[sq] >= 6) c = (char)(c + 32);
             *o++ = c;
         }
         if (empty) *o++ = (char)('0' + empty);
@@ -301,7 +301,7 @@ static void print_board(void) {
             char c = ' ';
             if (main_board.piece_on[sq] != EMPTY_SQUARE) {
                 c = "PNBRQK"[main_board.piece_on[sq] % 6];
-                if (main_board.color_on[sq] == BLACK) c = (char)(c + 32);
+                if (main_board.piece_on[sq] >= 6) c = (char)(c + 32);
             }
             printf(" %c |", c);
         }

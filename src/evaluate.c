@@ -181,7 +181,10 @@ static int endgame_scale(const Board *b) {
 }
 
 int evaluate(Board *b) {
-    int phase = b->game_phase > TOTAL_PHASE ? TOTAL_PHASE : b->game_phase;
+    int32_t psqt[2][2];
+    int raw_phase;
+    board_compute_psqt(b, psqt, &raw_phase);
+    int phase = raw_phase > TOTAL_PHASE ? TOTAL_PHASE : raw_phase;
 
     int wksq = lsb(b->pieces[WHITE][KING]);
     int bksq = lsb(b->pieces[BLACK][KING]);
@@ -189,9 +192,9 @@ int evaluate(Board *b) {
     const PawnEntry *pe = get_pawn_entry(b);
     Score total = pe->score;
 
-    /* Material + PST from incremental accumulators */
-    total.mg += b->psqt[WHITE][MG] - b->psqt[BLACK][MG];
-    total.eg += b->psqt[WHITE][EG] - b->psqt[BLACK][EG];
+    /* Material + PST */
+    total.mg += psqt[WHITE][MG] - psqt[BLACK][MG];
+    total.eg += psqt[WHITE][EG] - psqt[BLACK][EG];
 
     Bitboard wpawn_attacks = ((b->pieces[WHITE][PAWN] & NOT_FILE_H) << 9) |
                              ((b->pieces[WHITE][PAWN] & NOT_FILE_A) << 7);

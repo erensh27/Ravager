@@ -17,6 +17,9 @@ typedef struct {
 
 #define BOUND_NONE 3
 
+extern void    *tt_table;
+extern uint64_t tt_bucket_count;
+
 bool tt_alloc(int mb);
 void tt_clear(void);
 void tt_new_search(void);
@@ -25,7 +28,10 @@ void tt_store(uint64_t hash, int ply, Move move, int score, int eval,
               int bound, int depth, bool pv);
 int  tt_hashfull(void);
 Move tt_probe_move(uint64_t hash);
-void tt_prefetch(uint64_t hash);
+static inline void tt_prefetch(uint64_t hash) {
+    uint64_t idx = (uint64_t)(((__uint128_t)hash * tt_bucket_count) >> 64);
+    __builtin_prefetch((const unsigned char *)tt_table + idx * 32u);
+}
 bool tt_decay_depth(uint64_t hash, int expected_depth, int expected_bound);
 
 #endif

@@ -343,9 +343,9 @@ void generate_evasions(Board *b, MoveList *ml) {
     }
 }
 
-/* Quiet moves: everything generate_captures() leaves out. */
-void generate_quiets(Board *b, MoveList *ml) {
-    ml->count = 0;
+/* Quiet moves: everything generate_captures() leaves out (appended to ml). */
+void generate_quiets_into(const Board *b, MoveList *ml) {
+    Move *cur = ml->moves + ml->count;
     int side = b->side;
     Bitboard empty = ~b->occ_all;
     Bitboard occ = b->occ_all;
@@ -353,27 +353,47 @@ void generate_quiets(Board *b, MoveList *ml) {
 
     int king_sq = lsb(b->pieces[side][KING]);
     Bitboard km = king_attack_table[king_sq] & empty;
-    while (km) add_move(ml, encode_move(king_sq, lsb_pop(&km), FLAG_NORMAL, 0));
+    while (km) *cur++ = encode_move(king_sq, lsb_pop(&km), FLAG_NORMAL, 0);
+    ml->count = (int)(cur - ml->moves);
     gen_castling(b, ml);
+    cur = ml->moves + ml->count;
 
     Bitboard pawns = b->pieces[side][PAWN] & ~((side == WHITE) ? RANK_7 : RANK_2);
     Bitboard one = ((side == WHITE) ? (pawns << 8) : (pawns >> 8)) & empty;
     Bitboard two = ((side == WHITE) ? ((one & RANK_3) << 8) : ((one & RANK_6) >> 8)) & empty;
-    while (one) { int to = lsb_pop(&one); add_move(ml, encode_move(to - up, to, FLAG_NORMAL, 0)); }
-    while (two) { int to = lsb_pop(&two); add_move(ml, encode_move(to - 2 * up, to, FLAG_NORMAL, 0)); }
+    while (one) { int to = lsb_pop(&one); *cur++ = encode_move(to - up, to, FLAG_NORMAL, 0); }
+    while (two) { int to = lsb_pop(&two); *cur++ = encode_move(to - 2 * up, to, FLAG_NORMAL, 0); }
 
-    for (int pt = KNIGHT; pt <= QUEEN; pt++) {
-        Bitboard pieces = b->pieces[side][pt];
-        while (pieces) {
-            int from = lsb_pop(&pieces);
-            Bitboard t = pt == KNIGHT ? knight_attack_table[from]
-                       : pt == BISHOP ? bishop_attacks(from, occ)
-                       : pt == ROOK   ? rook_attacks(from, occ)
-                                      : queen_attacks(from, occ);
-            t &= empty;
-            while (t) add_move(ml, encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0));
-        }
+    Bitboard knights = b->pieces[side][KNIGHT];
+    while (knights) {
+        int from = lsb_pop(&knights);
+        Bitboard t = knight_attack_table[from] & empty;
+        while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
     }
+    Bitboard bishops = b->pieces[side][BISHOP];
+    while (bishops) {
+        int from = lsb_pop(&bishops);
+        Bitboard t = bishop_attacks(from, occ) & empty;
+        while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
+    }
+    Bitboard rooks = b->pieces[side][ROOK];
+    while (rooks) {
+        int from = lsb_pop(&rooks);
+        Bitboard t = rook_attacks(from, occ) & empty;
+        while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
+    }
+    Bitboard queens = b->pieces[side][QUEEN];
+    while (queens) {
+        int from = lsb_pop(&queens);
+        Bitboard t = queen_attacks(from, occ) & empty;
+        while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
+    }
+    ml->count = (int)(cur - ml->moves);
+}
+
+void generate_quiets(Board *b, MoveList *ml) {
+    ml->count = 0;
+    generate_quiets_into(b, ml);
 }
 
 bool move_is_noisy(const Board *b, Move m) {
@@ -478,6 +498,7 @@ bool move_gives_check(const Board *b, Move m) {
     if (piece_attacks(pt, side, to, occ) & (1ULL << eksq)) return true;
     /* Discovered check by a slider behind the moved piece. */
     Bitboard rq = (b->pieces[side][ROOK] | b->pieces[side][QUEEN]) & ~(1ULL << from);
+    if ((rook_empty_attacks[eksq] & rq) && (rook_attacks(eksq, occ) & rq)) return true;
     Bitboard bq = (b->pieces[side][BISHOP] | b->pieces[side][QUEEN]) & ~(1ULL << from);
-    return ((rook_attacks(eksq, occ) & rq) | (bishop_attacks(eksq, occ) & bq)) != 0;
+    return (bishop_empty_attacks[eksq] & bq) && (bishop_attacks(eksq, occ) & bq);
 }

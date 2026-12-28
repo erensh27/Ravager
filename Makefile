@@ -1,6 +1,8 @@
 # Ravager 3 — C11 UCI chess engine with an embedded network.
 #
 #   make                 native build for this machine (./ravager)
+#   make PGO=1           profile-guided build (runs bench to collect profile)
+#   make LTO=1           link-time optimization build
 #   make release         portable Linux build, x86-64-v3 (AVX2/BMI2/FMA)
 #   make windows         portable Windows build (MinGW-w64 cross compiler)
 #   make EVALFILE=...    embed a different network (run make clean first)
@@ -14,6 +16,22 @@ LDLIBS   += -lm
 ARCH_FLAGS     ?= -march=native
 PORTABLE_FLAGS := -march=x86-64-v3 -mtune=generic
 override CFLAGS += $(ARCH_FLAGS)
+
+PGO ?= 0
+LTO ?= 0
+PGO_BENCH_DEPTH ?= 12
+PGO_DIR := $(CURDIR)/.pgo
+IS_CLANG := $(shell $(CC) --version 2>/dev/null | grep -qi clang && echo 1 || echo 0)
+
+ifeq ($(LTO),1)
+ifeq ($(IS_CLANG),1)
+override CFLAGS  += -flto
+override LDFLAGS += -flto
+else
+override CFLAGS  += -flto=auto
+override LDFLAGS += -flto=auto
+endif
+endif
 
 EVALFILE ?= nets/Ravager_NET.nnue
 override CPPFLAGS += -DEVALFILE='"$(EVALFILE)"'
@@ -30,8 +48,35 @@ WINDOWS := ravager-windows-x64-avx2.exe
 
 all: $(TARGET)
 
+ifeq ($(PGO),1)
+PGO_BASE_CFLAGS := $(filter-out -Wall -Wextra -Wno-unused-parameter -Wno-missing-braces -pthread $(ARCH_FLAGS),$(CFLAGS))
+$(TARGET):
+	@rm -rf "$(PGO_DIR)" $(OBJ) $(DEP) $(TARGET)
+	@mkdir -p "$(PGO_DIR)"
+ifeq ($(IS_CLANG),1)
+	$(MAKE) PGO=0 LTO=0 ARCH_FLAGS="$(ARCH_FLAGS)" CC="$(CC)" EVALFILE="$(EVALFILE)" \
+		CFLAGS="$(PGO_BASE_CFLAGS) -fprofile-generate=$(PGO_DIR)" \
+		LDFLAGS="$(LDFLAGS) -fprofile-generate=$(PGO_DIR)" $(TARGET)
+	./$(TARGET) bench $(PGO_BENCH_DEPTH)
+	llvm-profdata merge -output="$(PGO_DIR)/default.profdata" "$(PGO_DIR)"/*.profraw
+	@rm -f $(OBJ) $(DEP) $(TARGET)
+	$(MAKE) PGO=0 LTO=0 ARCH_FLAGS="$(ARCH_FLAGS)" CC="$(CC)" EVALFILE="$(EVALFILE)" \
+		CFLAGS="$(PGO_BASE_CFLAGS) -fprofile-use=$(PGO_DIR)/default.profdata -Wno-profile-instr-unprofiled" \
+		LDFLAGS="$(LDFLAGS) -fprofile-use=$(PGO_DIR)/default.profdata" $(TARGET)
+else
+	$(MAKE) PGO=0 LTO=0 ARCH_FLAGS="$(ARCH_FLAGS)" CC="$(CC)" EVALFILE="$(EVALFILE)" \
+		CFLAGS="$(PGO_BASE_CFLAGS) -fprofile-generate=$(PGO_DIR)" \
+		LDFLAGS="$(LDFLAGS) -fprofile-generate=$(PGO_DIR)" $(TARGET)
+	./$(TARGET) bench $(PGO_BENCH_DEPTH)
+	@rm -f $(OBJ) $(DEP) $(TARGET)
+	$(MAKE) PGO=0 LTO=0 ARCH_FLAGS="$(ARCH_FLAGS)" CC="$(CC)" EVALFILE="$(EVALFILE)" \
+		CFLAGS="$(PGO_BASE_CFLAGS) -fprofile-use=$(PGO_DIR) -fno-peel-loops -fno-tracer" \
+		LDFLAGS="$(LDFLAGS) -fprofile-use=$(PGO_DIR)" $(TARGET)
+endif
+else
 $(TARGET): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDFLAGS) $(LDLIBS)
+endif
 
 %.o: %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
@@ -40,7 +85,7 @@ nnue/nnue.o: $(EVALFILE)
 
 release:
 	$(MAKE) clean
-	$(MAKE) ARCH_FLAGS="$(PORTABLE_FLAGS)" $(TARGET)
+	$(MAKE) PGO=$(PGO) LTO=$(LTO) ARCH_FLAGS="$(PORTABLE_FLAGS)" $(TARGET)
 	cp $(TARGET) $(RELEASE)
 	strip $(RELEASE)
 
@@ -75,7 +120,7 @@ test: $(TEST_BINS)
 	./tests/tt-test$(TEST_EXT)
 
 clean:
-	rm -f $(OBJ) $(DEP) $(TARGET) $(RELEASE) $(WINDOWS) $(TEST_BINS)
+	rm -rf $(OBJ) $(DEP) $(TARGET) $(RELEASE) $(WINDOWS) $(TEST_BINS) $(PGO_DIR)
 
 -include $(DEP)
 .PHONY: all release windows bench test clean

@@ -46,20 +46,23 @@ bool see_ge(const Board *b, Move m, int threshold) {
     int kings[2] = {lsb(b->pieces[WHITE][KING]), lsb(b->pieces[BLACK][KING])};
     Bitboard pinners[2];
     for (int c = 0; c < 2; c++)
-        pinners[c] = ((rook_attacks(kings[c], 0) & rooks) |
-                      (bishop_attacks(kings[c], 0) & bishops)) & b->occupancy[c ^ 1] & ~(1ULL << to);
+        pinners[c] = ((rook_empty_attacks[kings[c]] & rooks) |
+                      (bishop_empty_attacks[kings[c]] & bishops)) & b->occupancy[c ^ 1] & ~(1ULL << to);
     int side = b->side ^ 1;
 
     for (;;) {
         Bitboard mine = attackers & b->occupancy[side];
         /* Recompute blockers as exchanges uncover pins or remove pinners.
          * A pinned recapture is legal only along its king's pin ray. */
-        for (Bitboard pins = pinners[side] & occ; pins; pins &= pins - 1) {
-            int sniper = lsb(pins);
-            Bitboard blockers = between_table[kings[side]][sniper] & occ;
-            if (blockers && !(blockers & (blockers - 1)) &&
-                !(ray_table[kings[side]][sniper] & (1ULL << to)))
-                mine &= ~blockers;
+        Bitboard active_pins = pinners[side] & occ;
+        if (active_pins) {
+            do {
+                int sniper = lsb_pop(&active_pins);
+                Bitboard blockers = between_table[kings[side]][sniper] & occ;
+                if (blockers && !(blockers & (blockers - 1)) &&
+                    !(ray_table[kings[side]][sniper] & (1ULL << to)))
+                    mine &= ~blockers;
+            } while (active_pins);
         }
         if (!mine) break;
         for (next = PAWN; next <= KING; next++)

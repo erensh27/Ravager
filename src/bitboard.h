@@ -45,10 +45,29 @@ extern Bitboard between_table[64][64];
 extern Bitboard ray_table[64][64];
 extern Bitboard file_bitboard[8];
 extern Bitboard adjacent_files[8];
+extern Bitboard rook_empty_attacks[64];
+extern Bitboard bishop_empty_attacks[64];
 
+#if defined(__BMI2__) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+#define USE_PEXT 1
+extern Bitboard *rook_attack_table[64], *bishop_attack_table[64];
+extern Bitboard rook_masks[64], bishop_masks[64];
+
+static inline Bitboard rook_attacks(int sq, Bitboard occ) {
+    return rook_attack_table[sq][_pext_u64(occ, rook_masks[sq])];
+}
+static inline Bitboard bishop_attacks(int sq, Bitboard occ) {
+    return bishop_attack_table[sq][_pext_u64(occ, bishop_masks[sq])];
+}
+static inline Bitboard queen_attacks(int sq, Bitboard occ) {
+    return rook_attacks(sq, occ) | bishop_attacks(sq, occ);
+}
+#else
 Bitboard rook_attacks(int sq, Bitboard occ);
 Bitboard bishop_attacks(int sq, Bitboard occ);
 Bitboard queen_attacks(int sq, Bitboard occ);
+#endif
 
 void init_bitboards(void);
 

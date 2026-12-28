@@ -151,9 +151,6 @@ typedef struct {
     Bitboard occupancy[2];
     Bitboard occ_all;
     uint8_t  piece_on[64];     /* color*6 + type, 12 = empty */
-    uint8_t  color_on[64];
-    int32_t  psqt[2][2];       /* incremental material+PST: [color][MG|EG] */
-    int16_t  game_phase;       /* incremental game phase (max 24) */
     int      side;
     uint8_t  castling_rights;
     uint8_t  ep_square;
@@ -185,6 +182,7 @@ void generate_moves(Board *b, MoveList *ml);      /* pseudo-legal; filter with m
 void generate_evasions(Board *b, MoveList *ml);   /* fully legal; check evasions only */
 void generate_captures(Board *b, MoveList *ml);   /* captures, all promotions, en passant */
 void generate_quiets(Board *b, MoveList *ml);     /* the complement of generate_captures */
+void generate_quiets_into(const Board *b, MoveList *ml); /* appends to ml */
 bool move_is_pseudo_legal(const Board *b, Move m);
 bool move_is_legal(const Board *b, Move m);       /* for pseudo-legal moves */
 bool move_gives_check(const Board *b, Move m);
@@ -201,7 +199,20 @@ bool is_in_check(const Board *b, int side);
 Bitboard all_attackers_to(const Board *b, int sq, Bitboard occ);
 bool see_ge(const Board *b, Move m, int threshold); /* SEE >= threshold */
 extern const int see_values[7];
+extern uint64_t zobrist_piece[2][6][64];
+extern uint64_t zobrist_side;
+static inline uint64_t board_hash_after(const Board *b, Move m) {
+    uint64_t h = b->hash ^ zobrist_side;
+    int from = move_from(m), to = move_to(m), side = b->side;
+    int p = b->piece_on[from] % 6;
+    h ^= zobrist_piece[side][p][from] ^ zobrist_piece[side][p][to];
+    int cap = b->piece_on[to];
+    if (cap != EMPTY_SQUARE) h ^= zobrist_piece[side ^ 1][cap % 6][to];
+    return h;
+}
 void board_update_check_info(Board *b);
+int  board_game_phase(const Board *b);
+void board_compute_psqt(const Board *b, int32_t psqt[2][2], int *phase);
 bool board_upcoming_repetition(const Board *b, const uint64_t *keys, int idx, int span);
 int  evaluate(Board *b);
 void board_init_all(void);   /* init every table */

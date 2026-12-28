@@ -3,10 +3,10 @@
 #include "bitboard.h"
 #include "params.h"
 
-static uint64_t zobrist_piece[2][6][64];
+uint64_t zobrist_piece[2][6][64];
 static uint64_t zobrist_ep[8];
 static uint64_t zobrist_castling[16];
-static uint64_t zobrist_side;
+uint64_t zobrist_side;
 
 bool uci_chess960 = false;
 
@@ -61,11 +61,6 @@ static inline void put_piece(Board *b, int color, int piece, int sq) {
     b->occupancy[color]     |= bit;
     b->occ_all              |= bit;
     b->piece_on[sq] = (uint8_t)(color * 6 + piece);
-    b->color_on[sq] = (uint8_t)color;
-    int tsq = (color == WHITE) ? sq : sq_flip(sq);
-    b->psqt[color][MG] += psqt_mg_table[piece][tsq];
-    b->psqt[color][EG] += psqt_eg_table[piece][tsq];
-    b->game_phase      = (int16_t)(b->game_phase + PHASE_VALUES[piece]);
 }
 
 static inline void remove_piece(Board *b, int color, int piece, int sq) {
@@ -75,11 +70,6 @@ static inline void remove_piece(Board *b, int color, int piece, int sq) {
     b->occupancy[color]     &= ~bit;
     b->occ_all              &= ~bit;
     b->piece_on[sq] = EMPTY_SQUARE;
-    b->color_on[sq] = 0;
-    int tsq = (color == WHITE) ? sq : sq_flip(sq);
-    b->psqt[color][MG] -= psqt_mg_table[piece][tsq];
-    b->psqt[color][EG] -= psqt_eg_table[piece][tsq];
-    b->game_phase      = (int16_t)(b->game_phase - PHASE_VALUES[piece]);
 }
 
 static inline void move_piece_bb(Board *b, int color, int piece, int from, int to) {
@@ -91,12 +81,33 @@ static inline void move_piece_bb(Board *b, int color, int piece, int from, int t
     b->occ_all              ^= bits;
     b->piece_on[from] = EMPTY_SQUARE;
     b->piece_on[to]   = (uint8_t)(color * 6 + piece);
-    b->color_on[to]   = (uint8_t)color;
-    b->color_on[from] = 0;
-    int tfrom = (color == WHITE) ? from : sq_flip(from);
-    int tto   = (color == WHITE) ? to   : sq_flip(to);
-    b->psqt[color][MG] += psqt_mg_table[piece][tto] - psqt_mg_table[piece][tfrom];
-    b->psqt[color][EG] += psqt_eg_table[piece][tto] - psqt_eg_table[piece][tfrom];
+}
+
+int board_game_phase(const Board *b) {
+    int phase = 0;
+    for (int p = 0; p < 6; p++)
+        phase += PHASE_VALUES[p] * popcount(b->pieces[WHITE][p] | b->pieces[BLACK][p]);
+    return phase;
+}
+
+void board_compute_psqt(const Board *b, int32_t psqt[2][2], int *phase_out) {
+    int32_t mg[2] = {0, 0}, eg[2] = {0, 0};
+    int phase = 0;
+    for (int c = 0; c < 2; c++) {
+        for (int p = 0; p < 6; p++) {
+            Bitboard bb = b->pieces[c][p];
+            while (bb) {
+                int sq = lsb_pop(&bb);
+                int tsq = (c == WHITE) ? sq : sq_flip(sq);
+                mg[c] += psqt_mg_table[p][tsq];
+                eg[c] += psqt_eg_table[p][tsq];
+                phase += PHASE_VALUES[p];
+            }
+        }
+    }
+    psqt[WHITE][MG] = mg[WHITE]; psqt[WHITE][EG] = eg[WHITE];
+    psqt[BLACK][MG] = mg[BLACK]; psqt[BLACK][EG] = eg[BLACK];
+    *phase_out = phase;
 }
 
 static void clear_board(Board *b) {
@@ -270,12 +281,16 @@ void board_update_check_info(Board *b) {
     if (!b->pieces[us][KING]) return;
     int ksq = lsb(b->pieces[us][KING]);
     Bitboard occ = b->occ_all;
-    b->checkers = ((pawn_attack_table[us][ksq] & b->pieces[them][PAWN]) |
-                   (knight_attack_table[ksq] & b->pieces[them][KNIGHT]) |
-                   (rook_attacks(ksq, occ) & (b->pieces[them][ROOK] | b->pieces[them][QUEEN])) |
-                   (bishop_attacks(ksq, occ) & (b->pieces[them][BISHOP] | b->pieces[them][QUEEN])));
-    Bitboard snipers = (rook_attacks(ksq, 0) & (b->pieces[them][ROOK] | b->pieces[them][QUEEN])) |
-                       (bishop_attacks(ksq, 0) & (b->pieces[them][BISHOP] | b->pieces[them][QUEEN]));
+    Bitboard rq = b->pieces[them][ROOK] | b->pieces[them][QUEEN];
+    Bitboard bq = b->pieces[them][BISHOP] | b->pieces[them][QUEEN];
+    Bitboard r_snipers = rook_empty_attacks[ksq] & rq;
+    Bitboard b_snipers = bishop_empty_attacks[ksq] & bq;
+    Bitboard checkers = (pawn_attack_table[us][ksq] & b->pieces[them][PAWN]) |
+                        (knight_attack_table[ksq] & b->pieces[them][KNIGHT]);
+    if (r_snipers) checkers |= rook_attacks(ksq, occ) & rq;
+    if (b_snipers) checkers |= bishop_attacks(ksq, occ) & bq;
+    b->checkers = checkers;
+    Bitboard snipers = r_snipers | b_snipers;
     while (snipers) {
         int s = lsb_pop(&snipers);
         Bitboard between = between_table[ksq][s] & occ;
@@ -325,7 +340,7 @@ void make_move(Board *b, Move m) {
     int cap_sq = to;
     if (flags == FLAG_EP) cap_sq = (side == WHITE) ? to - 8 : to + 8;
 
-    if (flags == FLAG_EP || ((b->occ_all & (1ULL << cap_sq)) && (b->occupancy[opp] & (1ULL << cap_sq)))) {
+    if (flags == FLAG_EP || (b->occupancy[opp] & (1ULL << cap_sq))) {
         int captured = (flags == FLAG_EP) ? PAWN : (b->piece_on[cap_sq] % 6);
         u->captured_piece = (uint8_t)captured;
         b->hash ^= zobrist_piece[opp][captured][cap_sq];
@@ -337,8 +352,12 @@ void make_move(Board *b, Move m) {
         placed = promo_piece[move_promo(m)];
     }
 
-    if(flags==FLAG_CASTLE) castle_relocate(b,side,from,to,false);
-    else if (flags != FLAG_PROMO) {
+    if (__builtin_expect(flags == FLAG_NORMAL, 1)) {
+        b->hash ^= zobrist_piece[side][piece][from] ^ zobrist_piece[side][piece][to];
+        move_piece_bb(b, side, piece, from, to);
+    } else if (flags == FLAG_CASTLE) {
+        castle_relocate(b, side, from, to, false);
+    } else if (flags != FLAG_PROMO) {
         b->hash ^= zobrist_piece[side][piece][from] ^ zobrist_piece[side][piece][to];
         move_piece_bb(b, side, piece, from, to);
     } else {

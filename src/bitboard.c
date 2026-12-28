@@ -14,15 +14,15 @@ Bitboard between_table[64][64];
 Bitboard ray_table[64][64];
 Bitboard file_bitboard[8];
 Bitboard adjacent_files[8];
+Bitboard rook_empty_attacks[64];
+Bitboard bishop_empty_attacks[64];
 
-#if defined(__BMI2__) && (defined(__x86_64__) || defined(__i386__))
-#include <immintrin.h>
-#define USE_PEXT 1
+#ifdef USE_PEXT
 /* Pack each square's actual occupancy range instead of reserving the largest
  * range 64 times. This leaves more cache space for evaluation and histories. */
 static Bitboard rook_attack_data[102400], bishop_attack_data[5248];
-static Bitboard *rook_attack_table[64], *bishop_attack_table[64];
-static Bitboard rook_masks[64], bishop_masks[64];
+Bitboard *rook_attack_table[64], *bishop_attack_table[64];
+Bitboard rook_masks[64], bishop_masks[64];
 #endif
 
 /* Ray attacks along the given (rank, file) directions, stopping at blockers. */
@@ -47,23 +47,11 @@ static const int BISHOP_DIRS[4][2] = {{1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
 static Bitboard sliding_rook(int sq, Bitboard occ)   { return ray_attacks(sq, occ, ROOK_DIRS); }
 static Bitboard sliding_bishop(int sq, Bitboard occ) { return ray_attacks(sq, occ, BISHOP_DIRS); }
 
-Bitboard rook_attacks(int sq, Bitboard occ) {
-#ifdef USE_PEXT
-    return rook_attack_table[sq][_pext_u64(occ, rook_masks[sq])];
-#else
-    return sliding_rook(sq, occ);
+#ifndef USE_PEXT
+Bitboard rook_attacks(int sq, Bitboard occ) { return sliding_rook(sq, occ); }
+Bitboard bishop_attacks(int sq, Bitboard occ) { return sliding_bishop(sq, occ); }
+Bitboard queen_attacks(int sq, Bitboard occ) { return rook_attacks(sq, occ) | bishop_attacks(sq, occ); }
 #endif
-}
-Bitboard bishop_attacks(int sq, Bitboard occ) {
-#ifdef USE_PEXT
-    return bishop_attack_table[sq][_pext_u64(occ, bishop_masks[sq])];
-#else
-    return sliding_bishop(sq, occ);
-#endif
-}
-Bitboard queen_attacks(int sq, Bitboard occ) {
-    return rook_attacks(sq, occ) | bishop_attacks(sq, occ);
-}
 
 static Bitboard compute_rook_mask(int sq) {
     Bitboard m = 0; int r = sq >> 3, f = sq & 7;
@@ -183,19 +171,23 @@ void init_bitboards(void) {
     }
 #endif
 
-    /* Between / ray tables */
+    /* Empty-board slider rays and between/ray tables */
+    for (int a = 0; a < 64; a++) {
+        rook_empty_attacks[a] = rook_attacks(a, 0);
+        bishop_empty_attacks[a] = bishop_attacks(a, 0);
+    }
     for (int a = 0; a < 64; a++) {
         for (int b2 = 0; b2 < 64; b2++) {
             between_table[a][b2] = 0;
             ray_table[a][b2] = 0;
             if (a == b2) continue;
-            Bitboard ra = rook_attacks(a, 0), rb = rook_attacks(b2, 0);
+            Bitboard ra = rook_empty_attacks[a], rb = rook_empty_attacks[b2];
             if (ra & (1ULL << b2)) {
                 between_table[a][b2] = rook_attacks(a, 1ULL<<b2) & rook_attacks(b2, 1ULL<<a);
                 ray_table[a][b2] = (ra & rb) | (1ULL<<a) | (1ULL<<b2);
                 continue;
             }
-            Bitboard ba = bishop_attacks(a, 0), bb = bishop_attacks(b2, 0);
+            Bitboard ba = bishop_empty_attacks[a], bb = bishop_empty_attacks[b2];
             if (ba & (1ULL << b2)) {
                 between_table[a][b2] = bishop_attacks(a, 1ULL<<b2) & bishop_attacks(b2, 1ULL<<a);
                 ray_table[a][b2] = (ba & bb) | (1ULL<<a) | (1ULL<<b2);

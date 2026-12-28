@@ -48,7 +48,8 @@ int32_t nnue_raw_output(const Board *b, bool fresh) { return nnue_loaded ? net_e
 int nnue_evaluate_board(const Board *b) {
     if (!nnue_loaded || !nnue_enabled) return evaluate((Board *)b);
     int raw = nnue_raw_output(b, true);
-    int phase = b->game_phase > 24 ? 24 : b->game_phase;
+    int phase = board_game_phase(b);
+    if (phase > 24) phase = 24;
     int v = raw * (128 + phase) / 152;
     return v < -30076 ? -30076 : v > 30076 ? 30076 : v;
 }

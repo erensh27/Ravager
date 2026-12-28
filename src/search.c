@@ -114,6 +114,7 @@ typedef struct {
     Board    board;
     int      id;
     _Atomic uint64_t nodes;
+    uint64_t local_nodes;
     _Atomic uint64_t tbhits;
     int      seldepth, root_depth, completed, score;
     Move     best_pv[MAX_PLY + 1];
@@ -239,8 +240,7 @@ static void tm_rescale(double node_fraction) {
 static inline bool should_stop(ThreadData *t) {
     if (atomic_load_explicit(&stop_flag, memory_order_relaxed)) return true;
     if (t->id != 0) return false;
-    uint64_t n = atomic_load_explicit(&t->nodes, memory_order_relaxed);
-    if (n & 1023) return false;
+    if (t->local_nodes & 1023) return false;
     if (limits.nodes && total_nodes() >= limits.nodes) {
         atomic_store(&stop_flag, true);
         return true;
@@ -265,12 +265,13 @@ static inline int  mated_in(int ply) { return -MATE_SCORE + ply; }
 static inline int  mate_in(int ply) { return MATE_SCORE - ply; }
 
 static inline void add_node(ThreadData *t) {
-    atomic_store_explicit(&t->nodes, atomic_load_explicit(&t->nodes, memory_order_relaxed) + 1,
-                          memory_order_relaxed);
+    uint64_t n = ++t->local_nodes;
+    if (__builtin_expect((n & 1023) == 0, 0))
+        atomic_store_explicit(&t->nodes, n, memory_order_relaxed);
 }
 
 static inline int draw_score(ThreadData *t) {
-    return (int)(atomic_load_explicit(&t->nodes, memory_order_relaxed) & 2) - 1;
+    return (int)(t->local_nodes & 2) - 1;
 }
 
 static inline int captured_type(const Board *b, Move m) {
@@ -693,10 +694,8 @@ static Move picker_next(Picker *p, ThreadData *t, const Stack *ss) {
     case ST_GEN_QUIET:
         p->stage = ST_REMAINING;
         if (!p->skip_quiets) {
-            MoveList q;
-            generate_quiets(b, &q);
             int start = p->list.count;
-            for (int i = 0; i < q.count; i++) p->list.moves[p->list.count++] = q.moves[i];
+            generate_quiets_into(b, &p->list);
             score_quiets(t, ss, &p->list, start);
         }
         break;
@@ -745,9 +744,9 @@ static inline void do_move(ThreadData *t, Stack *ss, Move m, bool tactical) {
     ss->tactical = tactical;
     ss->cont = &t->cont[b->checkers != 0][tactical][piece][ss->to];
     ss->reduction = 0;
+    tt_prefetch(board_hash_after(b, m));
     nnue_push_move(b, m);
     make_move(b, m);
-    tt_prefetch(b->hash);
     t->keys[t->key_root + ss->ply + 1] = b->hash;
     (ss + 1)->plies_from_null = ss->plies_from_null + 1;
     (ss + 1)->critical_ply = ss->critical_ply;
@@ -803,7 +802,7 @@ static int qsearch(ThreadData *t, Stack *ss, int alpha, int beta, bool pv_node) 
         if (alpha >= beta) return alpha;
     }
 
-    TTHit hit;
+    TTHit hit = {0};
     bool tt_hit = tt_probe(b->hash, ply, b->half_move_clock, &hit);
     Move tt_move = NO_MOVE;
     if (tt_hit) {
@@ -1213,7 +1212,7 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
         if (quiet) { if (n_quiets < MAX_MOVES) quiets[n_quiets++] = m; }
         else if (n_tacticals < MAX_MOVES) tacticals[n_tacticals++] = m;
 
-        uint64_t nodes_before = atomic_load_explicit(&t->nodes, memory_order_relaxed);
+        uint64_t nodes_before = t->local_nodes;
         moves_made++;
         int ext = m == tt_move ? sext : 0;
         if (ext >= 2) ss->dext++;
@@ -1268,7 +1267,7 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
         if (ext >= 2) ss->dext--;
 
         if (root && t->id == 0 && excluded == NO_MOVE)
-            t->root_nodes[from][move_to(m)] += atomic_load_explicit(&t->nodes, memory_order_relaxed) - nodes_before;
+            t->root_nodes[from][move_to(m)] += t->local_nodes - nodes_before;
         if (stopped()) return 0;
 
         if (root && excluded == NO_MOVE && (moves_made == 1 || score > alpha))
@@ -1495,7 +1494,7 @@ static void iterative_deepening(ThreadData *t) {
             tm_stability = best == tm_prev_best ? tm_stability + 1 : 0;
             double frac = -1;
             if (depth > 8 && best != NO_MOVE) {
-                uint64_t n = atomic_load_explicit(&t->nodes, memory_order_relaxed);
+                uint64_t n = t->local_nodes;
                 frac = n ? (double)t->root_nodes[move_from(best)][move_to(best)] / (double)n : -1;
             }
             tm_rescale(frac);
@@ -1514,6 +1513,7 @@ static void *thread_main(void *arg) {
     ThreadData *t = arg;
     nnue_prepare_search(&t->board);   /* network state is thread-local */
     iterative_deepening(t);
+    atomic_store_explicit(&t->nodes, t->local_nodes, memory_order_relaxed);
     return NULL;
 }
 
@@ -1563,6 +1563,7 @@ static int legal_moves(Board *b, Move *out);
 static void reset_thread(ThreadData *t, const Board *root, const uint64_t *history, int history_len) {
     t->board = *root;
     t->board.ply = 0;
+    t->local_nodes = 0;
     atomic_store(&t->nodes, 0);
     t->tbhits = 0;
     t->seldepth = t->root_depth = t->completed = 0;
