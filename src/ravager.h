@@ -14,9 +14,9 @@
 #include <time.h>
 
 #define ENGINE_NAME    "Ravager"
-#define ENGINE_VERSION "3"
+#define ENGINE_VERSION "4"
 #define ENGINE_FULL_NAME ENGINE_NAME " " ENGINE_VERSION
-#define ENGINE_AUTHOR  "erensh27"
+#define ENGINE_AUTHOR  "Abhinav Tiwari"
 
 /* Colours */
 #define WHITE 0
