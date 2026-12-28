@@ -7,9 +7,6 @@ A UCI chess engine written in C11, pairing a modern alpha-beta search with an em
 ## Installation
 
 Stable builds are published on the [releases page](https://github.com/erensh27/Ravager/releases).
-Development builds of the current `main` branch (Linux and Windows, x86-64 with
-AVX2, network embedded) are kept in [`dev-builds/`](dev-builds), rebuilt by
-GitHub Actions on every change to the engine sources.
 
 To build it yourself:
 
