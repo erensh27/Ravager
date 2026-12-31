@@ -38,29 +38,36 @@
 #define WIDTH 1024
 #define HALF  512
 #define AUX   64368
+#define THREAT_ORBITS 14952
+#define PP_ORBITS     390
+#define PACKED_AUX    ((THREAT_ORBITS + PP_ORBITS) * 4)
 #define PSQT  11264
-#define CAP   1024
+#define CAP   512
 #define FRAMES (MAX_PLY + 16)
-#define AUX_BYTES  ((size_t)AUX * WIDTH)
-#define PSQT_BYTES ((size_t)PSQT * WIDTH * 2)
-#define BIAS_OFFSET (AUX_BYTES + PSQT_BYTES)
-#define L1_OFFSET  (BIAS_OFFSET + WIDTH * 2)
-#define L1B_OFFSET (L1_OFFSET + 1024 * 8 * 32)
-#define L2_OFFSET  (L1B_OFFSET + 8 * 32 * 4)
-#define L2B_OFFSET (L2_OFFSET + 32 * 8 * 64 * 4)
-#define L3_OFFSET  (L2B_OFFSET + 8 * 64 * 4)
-#define L3B_OFFSET (L3_OFFSET + 32 * 8 * 4)
+#define AUX_BYTES        ((size_t)AUX * WIDTH)
+#define PACKED_AUX_BYTES ((size_t)PACKED_AUX * WIDTH)
+#define PSQT_BYTES       ((size_t)PSQT * WIDTH * 2)
+#define BIAS_OFFSET      (AUX_BYTES + PSQT_BYTES)
+#define PACKED_BIAS_OFF  (PACKED_AUX_BYTES + PSQT_BYTES)
+#define L1_OFFSET        (BIAS_OFFSET + WIDTH * 2)
+#define L1B_OFFSET       (L1_OFFSET + 1024 * 8 * 32)
+#define L2_OFFSET        (L1B_OFFSET + 8 * 32 * 4)
+#define L2B_OFFSET       (L2_OFFSET + 32 * 8 * 64 * 4)
+#define L3_OFFSET        (L2B_OFFSET + 8 * 64 * 4)
+#define L3B_OFFSET       (L3_OFFSET + 32 * 8 * 4)
 _Static_assert(L3B_OFFSET + 8 * 4 == NET_BYTES, "network size");
+_Static_assert(PACKED_AUX < 65536, "packed aux row id fits uint16_t");
 
 static unsigned char *data;
 static size_t data_size;
-static const int8_t *aw;              /* threat/pawn-pair rows */
+static const uint8_t *aw;             /* offset-128 threat/pawn-pair rows in 4-row orbits */
 static const int16_t *pw, *bias;      /* piece-square rows, biases */
 static _Alignas(64) int8_t w1[8][32768];
 static bool w1_pair_safe[8];
 static bool net_avx512_pack;
 static _Alignas(64) float b1[8][32], w2[8][32][64], b2[8][64], w3[8][32], b3[8];
 static _Alignas(64) const int16_t zero_acc[WIDTH];
+static _Alignas(64) uint8_t zero_aux_row[WIDTH];
 static _Alignas(16) uint8_t group_indices[256][8];
 static uint64_t network_generation;
 const char *net_tier = "scalar";
@@ -95,23 +102,32 @@ static uint16_t square_offset[12][64], piece_span[12];
 static uint32_t piece_base[12];
 static Bitboard empty_attacks[7][64];
 static const uint8_t ea_idx[12] = {0, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6};
+static const uint8_t pt_of[12]  = {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5};
 
-static inline uint32_t rank_of_target(int a, int ff, int tt) {
-#if defined(__BMI2__) && (defined(__x86_64__) || defined(__i386__))
-    return (uint32_t)__builtin_popcountll(_bzhi_u64(empty_attacks[ea_idx[a]][ff], (unsigned)tt));
-#else
-    return (uint32_t)__builtin_popcountll(empty_attacks[ea_idx[a]][ff] & ((1ULL << tt) - 1));
-#endif
-}
+/* Canonical 4-row orbit tables: orbit_base[a][v] + orbit_lut2[pt][cf32][ct]. */
 static int32_t key_base[12][12];
 static uint8_t key_dup[12][12];
+static int32_t orbit_base[12][12];
+static uint16_t orbit_lut2[5][32][64];
+/* Pawn-pair (p=0, m=0) packed row id indexed by [c1*2+c2][s1-8][(df+1)*6 + r2 - 1]. */
+static uint16_t pp_slot[4][48][18];
+static uint16_t pp_rep_ids[PP_ORBITS][4];
+static bool tables_ready;
+
+static inline uint32_t orbit_slot_id(uint32_t orbit, uint32_t vi) {
+    return (orbit << 2) | (vi ^ ((orbit & 1u) << 1));
+}
+
+static inline uint32_t view_bits(uint8_t view) {
+    return (uint32_t)(((view >> 5) & 1u) | ((view & 4u) >> 1));
+}
 
 static inline int16_t wrap(int v) { return (int16_t)(uint16_t)v; }
 static inline int clip(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
 static inline Bitboard attacks(int piece, int sq, Bitboard occ) {
-    switch (piece % 6) {
-        case PAWN:   return pawn_attack_table[piece / 6][sq];
+    switch (pt_of[piece]) {
+        case PAWN:   return pawn_attack_table[piece >= 6][sq];
         case KNIGHT: return knight_attack_table[sq];
         case BISHOP: return bishop_attacks(sq, occ);
         case ROOK:   return rook_attacks(sq, occ);
@@ -129,7 +145,27 @@ static int targets(int attacker, int victim) {
 }
 static int target_count(int t) { return t == PAWN ? 4 : t == KING ? 0 : (t == BISHOP || t == ROOK) ? 8 : 10; }
 
+static inline uint32_t raw_threat_id(int a, int ff, int v, int tt) {
+#if defined(__BMI2__) && (defined(__x86_64__) || defined(__i386__))
+    uint32_t rk = (uint32_t)__builtin_popcountll(_bzhi_u64(empty_attacks[ea_idx[a]][ff], (unsigned)tt));
+#else
+    uint32_t rk = (uint32_t)__builtin_popcountll(empty_attacks[ea_idx[a]][ff] & ((1ULL << tt) - 1));
+#endif
+    return (uint32_t)key_base[a][v] + square_offset[a][ff] + rk;
+}
+
+static inline uint32_t raw_pp_id(int s1, int c1, int s2, int c2, int view) {
+    int p = (view >> 5) & 1;
+    unsigned a = (unsigned)((s1 ^ view) - 8 + (c1 ^ p) * 48);
+    unsigned v = (unsigned)((s2 ^ view) - 8 + (c2 ^ p) * 48);
+    unsigned hi = a > v ? a : v, lo = a < v ? a : v;
+    return hi * (hi - 1) / 2 + lo;
+}
+
 static void feature_tables(void) {
+    if (tables_ready) return;
+    tables_ready = true;
+    memset(zero_aux_row, 0x80, sizeof zero_aux_row);
     for (int s = 0; s < 64; s++) {
         pair_files[s] = 0;
         for (int f = 0; f < 8; f++)
@@ -147,22 +183,84 @@ static void feature_tables(void) {
             square_offset[p][s] = (uint16_t)n;
             Bitboard bb = attacks(p, s, 0);
             empty_attacks[ea_idx[p]][s] = bb;
-            if (p % 6 != PAWN || (s >= 8 && s < 56)) n += popcount(bb);
+            if (pt_of[p] != PAWN || (s >= 8 && s < 56)) n += popcount(bb);
         }
         piece_base[p] = global;
         piece_span[p] = (uint16_t)n;
-        global += (uint32_t)(n * target_count(p % 6));
+        global += (uint32_t)(n * target_count(pt_of[p]));
     }
-    /* key = key_base[a][v] + square_offset[a][from] + square_rank[a][from][to]; -1 marks an absent
-     * feature. A same-type pair is counted once: dropped when from < to in the perspective's frame. */
+    assert(global == 59808);
     for (int a = 0; a < 12; a++)
         for (int v = 0; v < 12; v++) {
-            int local = targets(a % 6, v % 6);
-            key_dup[a][v] = a % 6 == v % 6 && (a / 6 != v / 6 || a % 6 != PAWN);
+            int local = targets(pt_of[a], pt_of[v]);
+            key_dup[a][v] = pt_of[a] == pt_of[v] && ((a >= 6) != (v >= 6) || pt_of[a] != PAWN);
             key_base[a][v] = local < 0 ? -1
-                : (int32_t)(4560 + piece_base[a] + (uint32_t)((v / 6 * (target_count(a % 6) / 2) + local) * piece_span[a]));
+                : (int32_t)(4560 + piece_base[a] + (uint32_t)(((v >= 6) * (target_count(pt_of[a]) / 2) + local) * piece_span[a]));
         }
-    assert(global == 59808);
+    /* Build canonical 4-row threat orbits (files a..d, white attacker). */
+    uint32_t o_count = 0;
+    int32_t c_base[5][12];
+    for (int ca = 0; ca < 5; ca++) {
+        int n = 0;
+        for (int cf = 0; cf < 64; cf++) {
+            if (cf & 4) continue;
+            int cf32 = ((cf >> 3) << 2) | (cf & 3);
+            if (ca == PAWN && (cf < 8 || cf >= 56)) continue;
+            for (Bitboard bb = empty_attacks[ea_idx[ca]][cf]; bb; bb &= bb - 1)
+                orbit_lut2[ca][cf32][__builtin_ctzll(bb)] = (uint16_t)n++;
+        }
+        for (int cv = 0; cv < 12; cv++) {
+            if (key_base[ca][cv] >= 0) {
+                c_base[ca][cv] = (int32_t)o_count;
+                o_count += (uint32_t)n;
+            } else {
+                c_base[ca][cv] = -1;
+            }
+        }
+    }
+    assert(o_count == THREAT_ORBITS);
+    for (int a = 0; a < 12; a++)
+        for (int v = 0; v < 12; v++) {
+            int ca = pt_of[a];
+            if (ca == KING) { orbit_base[a][v] = -1; continue; }
+            int cv = pt_of[v] + ((a >= 6) != (v >= 6) ? 6 : 0);
+            orbit_base[a][v] = c_base[ca][cv];
+        }
+    /* Build canonical 4-row pawn-pair orbits (stored right after threat orbits). */
+    static const uint8_t views[4] = {0, 56, 7, 63};
+    static uint16_t pp_seen[4560];
+    memset(pp_seen, 0xFF, sizeof pp_seen);
+    uint32_t pp_orb = 0;
+    for (int s1 = 8; s1 < 56; s1++)
+        for (int s2 = s1 + 1; s2 < 56; s2++) {
+            int df = (s2 & 7) - (s1 & 7);
+            if (df < -1 || df > 1) continue;
+            int col = (df + 1) * 6 + (s2 >> 3) - 1;
+            for (int c1 = 0; c1 < 2; c1++)
+                for (int c2 = 0; c2 < 2; c2++) {
+                    uint32_t ids[4], canon = UINT32_MAX;
+                    for (int vi = 0; vi < 4; vi++) {
+                        ids[vi] = raw_pp_id(s1, c1, s2, c2, views[vi]);
+                        if (ids[vi] < canon) canon = ids[vi];
+                    }
+                    uint16_t orb;
+                    uint32_t local_orb;
+                    if (pp_seen[canon] == 0xFFFF) {
+                        local_orb = pp_orb++;
+                        orb = (uint16_t)(THREAT_ORBITS + local_orb);
+                        pp_seen[canon] = orb;
+                        for (int vi = 0; vi < 4; vi++) pp_rep_ids[local_orb][vi] = (uint16_t)ids[vi];
+                    } else {
+                        orb = pp_seen[canon];
+                        local_orb = (uint32_t)(orb - THREAT_ORBITS);
+                    }
+                    uint32_t vi_rel = 0;
+                    while (vi_rel < 4 && pp_rep_ids[local_orb][vi_rel] != (uint16_t)ids[0]) vi_rel++;
+                    assert(vi_rel < 4);
+                    pp_slot[c1 * 2 + c2][s1 - 8][col] = (uint16_t)orbit_slot_id(orb, vi_rel);
+                }
+        }
+    assert(pp_orb == PP_ORBITS);
 }
 
 static const unsigned char geometry[32] = {
@@ -170,7 +268,7 @@ static const unsigned char geometry[32] = {
     12, 12, 13, 13, 12, 12, 13, 13, 14, 14, 15, 15, 14, 14, 15, 15};
 
 static inline unsigned psqt_index(int bucket, int view, int piece, int sq, int p) {
-    int t = piece % 6, c = t == KING ? 0 : ((piece / 6) ^ p);
+    int t = pt_of[piece], c = t == KING ? 0 : ((piece >= 6) ^ p);
     return (unsigned)(bucket * 704 + c * 384 + t * 64 + (sq ^ view));
 }
 
@@ -186,180 +284,234 @@ static inline Bitboard victim_mask(const Frame *f, int pt) {
     return f->men;
 }
 
+static inline void prefetch_aw_init(const uint8_t *q) {
+    if (net_avx512_pack) {
+        __builtin_prefetch(q, 0, 3);
+        __builtin_prefetch(q + 64, 0, 3);
+        __builtin_prefetch(q + 128, 0, 3);
+        __builtin_prefetch(q + 192, 0, 3);
+    } else {
+        __builtin_prefetch(q, 0, 1);
+        __builtin_prefetch(q + 64, 0, 1);
+    }
+}
+
+static inline void prefetch_pw_init(const int16_t *q) {
+    if (net_avx512_pack) {
+        __builtin_prefetch(q, 0, 3);
+        __builtin_prefetch(q + 32, 0, 3);
+        __builtin_prefetch(q + 64, 0, 3);
+        __builtin_prefetch(q + 96, 0, 3);
+    } else {
+        __builtin_prefetch(q, 0, 1);
+        __builtin_prefetch(q + 32, 0, 1);
+    }
+}
+
 static inline int emit_targets_one(const Frame *fr, int from, int ap, Bitboard targets,
-                                   int p, int fl, uint32_t *out, int n) {
-    int a = (ap / 6 ^ p) * 6 + ap % 6, ff = from ^ fl;
+                                   uint8_t view, uint32_t *out, int n) {
+    int pt = pt_of[ap], a_blk = ap >= 6;
+    int cflip = (a_blk ? 56 : 0) ^ ((from & 4) ? 7 : 0);
+    int cf = from ^ cflip;
+    uint32_t cf32 = (uint32_t)(((cf >> 3) << 2) | (cf & 3));
+    const uint16_t *lut_row = orbit_lut2[pt][cf32];
+    const int32_t *ob = orbit_base[ap];
+    const uint8_t *kd = key_dup[ap];
+    uint32_t vi = (uint32_t)((a_blk ^ ((view >> 5) & 1u)) | (((from ^ view) & 4) >> 1));
     for (Bitboard t = targets; t; t &= t - 1) {
         int to = __builtin_ctzll(t), vp = fr->squares[to];
-        int v = (vp / 6 ^ p) * 6 + vp % 6, tt = to ^ fl;
-        int32_t kb = key_base[a][v];
-        assert(kb >= 0);
-        if (!(key_dup[a][v] && ff < tt)) {
+        assert(ob[vp] >= 0);
+        if (!(kd[vp] && from < to)) {
             assert(n < CAP);
-            uint32_t id = (uint32_t)kb + square_offset[a][ff] + rank_of_target(a, ff, tt);
+            uint32_t orbit = (uint32_t)ob[vp] + lut_row[to ^ cflip];
+            uint32_t id = orbit_slot_id(orbit, vi);
             out[n++] = id;
-            const int8_t *q = aw + (size_t)id * WIDTH;
-            __builtin_prefetch(q, 0, 3); __builtin_prefetch(q + 64, 0, 3);
+            prefetch_aw_init(aw + (size_t)id * WIDTH);
         }
     }
     return n;
 }
 
 static inline void emit_targets_both(const Frame *fr, int from, int ap, Bitboard targets,
-                                     int fl0, int fl1, uint32_t *out0, int *n0p,
-                                     uint32_t *out1, int *n1p) {
-    int a0 = ap, a1 = ap < 6 ? ap + 6 : ap - 6;
-    int ff0 = from ^ fl0, ff1 = from ^ fl1;
+                                     uint8_t fl0, uint32_t flip_xor,
+                                     uint32_t *out0, int *n0p, uint32_t *out1, int *n1p) {
+    int pt = pt_of[ap], a_blk = ap >= 6;
+    int cflip = (a_blk ? 56 : 0) ^ ((from & 4) ? 7 : 0);
+    int cf = from ^ cflip;
+    uint32_t cf32 = (uint32_t)(((cf >> 3) << 2) | (cf & 3));
+    const uint16_t *lut_row = orbit_lut2[pt][cf32];
+    const int32_t *ob = orbit_base[ap];
+    const uint8_t *kd = key_dup[ap];
+    uint32_t vi0 = (uint32_t)(a_blk | (((from ^ fl0) & 4) >> 1));
     int n0 = *n0p, n1 = *n1p;
     for (Bitboard t = targets; t; t &= t - 1) {
         int to = __builtin_ctzll(t), vp = fr->squares[to];
-        int v0 = vp, v1 = vp < 6 ? vp + 6 : vp - 6;
-        int tt0 = to ^ fl0, tt1 = to ^ fl1;
-        int32_t kb0 = key_base[a0][v0];
-        assert(kb0 >= 0 && n0 < CAP && n1 < CAP);
-        uint32_t valid0 = (uint32_t)!(key_dup[a0][v0] && ff0 < tt0);
-        uint32_t id0 = (uint32_t)kb0 + square_offset[a0][ff0] + rank_of_target(a0, ff0, tt0);
-        out0[n0] = id0;
-        if (valid0) { const int8_t *q = aw + (size_t)id0 * WIDTH; __builtin_prefetch(q, 0, 3); __builtin_prefetch(q + 64, 0, 3); n0++; }
-        uint32_t valid1 = (uint32_t)!(key_dup[a1][v1] && ff1 < tt1);
-        uint32_t id1 = (uint32_t)key_base[a1][v1] + square_offset[a1][ff1] + rank_of_target(a1, ff1, tt1);
-        out1[n1] = id1;
-        if (valid1) { const int8_t *q = aw + (size_t)id1 * WIDTH; __builtin_prefetch(q, 0, 3); __builtin_prefetch(q + 64, 0, 3); n1++; }
+        assert(ob[vp] >= 0);
+        if (!(kd[vp] && from < to)) {
+            assert(n0 < CAP && n1 < CAP);
+            uint32_t orbit = (uint32_t)ob[vp] + lut_row[to ^ cflip];
+            uint32_t id0 = orbit_slot_id(orbit, vi0);
+            uint32_t id1 = id0 ^ flip_xor;
+            out0[n0++] = id0;
+            out1[n1++] = id1;
+            prefetch_aw_init(aw + (size_t)id0 * WIDTH);
+            prefetch_aw_init(aw + (size_t)id1 * WIDTH);
+        }
     }
     *n0p = n0; *n1p = n1;
 }
 
 static void edge_deltas_one(const Frame *f, const Frame *old, Bitboard changed,
-                            Bitboard affected_u, int p,
+                            Bitboard affected_lk, Bitboard affected_d, Bitboard affected_o,
+                            Bitboard cap_sq_bb, uint8_t view,
                             uint32_t *add, int *nap, uint32_t *sub, int *nsp) {
-    int fl = f->view[p], na = *nap, ns = *nsp;
+    int na = *nap, ns = *nsp;
     Bitboard keep_men = f->men & ~changed;
-    Bitboard sliders = f->diag | f->orth;
     for (Bitboard l = changed; l; l &= l - 1) {
         int from = __builtin_ctzll(l);
         Bitboard bit = 1ULL << from;
         if (f->men & bit) {
             int ap = f->squares[from];
-            na = emit_targets_one(f, from, ap, attacks(ap, from, f->occ) & victim_mask(f, ap % 6), p, fl, add, na);
+            Bitboard t = attacks(ap, from, f->occ) & victim_mask(f, pt_of[ap]);
+            if (t) na = emit_targets_one(f, from, ap, t, view, add, na);
         }
         if (old->men & bit) {
             int ap = old->squares[from];
-            ns = emit_targets_one(old, from, ap, attacks(ap, from, old->occ) & victim_mask(old, ap % 6), p, fl, sub, ns);
+            Bitboard t = attacks(ap, from, old->occ) & victim_mask(old, pt_of[ap]);
+            if (t) ns = emit_targets_one(old, from, ap, t, view, sub, ns);
         }
     }
-    for (Bitboard l = affected_u; l; l &= l - 1) {
+    for (Bitboard l = affected_lk; l; l &= l - 1) {
+        int from = __builtin_ctzll(l);
+        int ap = f->squares[from], pt = pt_of[ap];
+        Bitboard att = (pt == PAWN ? pawn_attack_table[ap >= 6][from]
+                      : pt == KNIGHT ? knight_attack_table[from]
+                      : cap_sq_bb) & changed;
+        Bitboard add_t = att & victim_mask(f, pt);
+        Bitboard sub_t = att & victim_mask(old, pt);
+        if (add_t) na = emit_targets_one(f, from, ap, add_t, view, add, na);
+        if (sub_t) ns = emit_targets_one(old, from, ap, sub_t, view, sub, ns);
+    }
+    for (Bitboard l = affected_d | affected_o; l; l &= l - 1) {
         int from = __builtin_ctzll(l);
         Bitboard bit = 1ULL << from;
-        int ap = f->squares[from], pt = ap % 6;
-        if (!(sliders & bit)) {
-            Bitboard att = (pt == PAWN ? pawn_attack_table[ap / 6][from] : knight_attack_table[from]) & changed;
-            Bitboard add_t = att & victim_mask(f, pt);
-            Bitboard sub_t = att & victim_mask(old, pt);
-            if (add_t) na = emit_targets_one(f, from, ap, add_t, p, fl, add, na);
-            if (sub_t) ns = emit_targets_one(old, from, ap, sub_t, p, fl, sub, ns);
-        } else {
-            Bitboard old_att = slider_attacks(pt, from, old->occ);
-            Bitboard new_att = slider_attacks(pt, from, f->occ);
-            Bitboard add_t = (new_att & f->men & ~(old_att & keep_men)) & victim_mask(f, pt);
-            Bitboard sub_t = (old_att & old->men & ~(new_att & keep_men)) & victim_mask(old, pt);
-            if (add_t) na = emit_targets_one(f, from, ap, add_t, p, fl, add, na);
-            if (sub_t) ns = emit_targets_one(old, from, ap, sub_t, p, fl, sub, ns);
+        int ap = f->squares[from], pt = pt_of[ap];
+        Bitboard old_att = 0, new_att = 0;
+        if (affected_d & bit) {
+            old_att |= bishop_attacks(from, old->occ);
+            new_att |= bishop_attacks(from, f->occ);
         }
+        if (affected_o & bit) {
+            old_att |= rook_attacks(from, old->occ);
+            new_att |= rook_attacks(from, f->occ);
+        }
+        Bitboard add_t = (new_att & f->men & ~(old_att & keep_men)) & victim_mask(f, pt);
+        Bitboard sub_t = (old_att & old->men & ~(new_att & keep_men)) & victim_mask(old, pt);
+        if (add_t) na = emit_targets_one(f, from, ap, add_t, view, add, na);
+        if (sub_t) ns = emit_targets_one(old, from, ap, sub_t, view, sub, ns);
     }
     *nap = na; *nsp = ns;
 }
 
 static void edge_deltas_both(const Frame *f, const Frame *old, Bitboard changed,
-                             Bitboard affected_u,
+                             Bitboard affected_lk, Bitboard affected_d, Bitboard affected_o,
+                             Bitboard cap_sq_bb, uint32_t flip_xor,
                              uint32_t *add0, int *na0p, uint32_t *add1, int *na1p,
                              uint32_t *sub0, int *ns0p, uint32_t *sub1, int *ns1p) {
-    int fl0 = f->view[0], fl1 = f->view[1];
+    uint8_t fl0 = f->view[0];
     int na0 = *na0p, na1 = *na1p, ns0 = *ns0p, ns1 = *ns1p;
     Bitboard keep_men = f->men & ~changed;
-    Bitboard sliders = f->diag | f->orth;
     for (Bitboard l = changed; l; l &= l - 1) {
         int from = __builtin_ctzll(l);
         Bitboard bit = 1ULL << from;
         if (f->men & bit) {
             int ap = f->squares[from];
-            Bitboard t = attacks(ap, from, f->occ) & victim_mask(f, ap % 6);
-            if (t) emit_targets_both(f, from, ap, t, fl0, fl1, add0, &na0, add1, &na1);
+            Bitboard t = attacks(ap, from, f->occ) & victim_mask(f, pt_of[ap]);
+            if (t) emit_targets_both(f, from, ap, t, fl0, flip_xor, add0, &na0, add1, &na1);
         }
         if (old->men & bit) {
             int ap = old->squares[from];
-            Bitboard t = attacks(ap, from, old->occ) & victim_mask(old, ap % 6);
-            if (t) emit_targets_both(old, from, ap, t, fl0, fl1, sub0, &ns0, sub1, &ns1);
+            Bitboard t = attacks(ap, from, old->occ) & victim_mask(old, pt_of[ap]);
+            if (t) emit_targets_both(old, from, ap, t, fl0, flip_xor, sub0, &ns0, sub1, &ns1);
         }
     }
-    for (Bitboard l = affected_u; l; l &= l - 1) {
+    for (Bitboard l = affected_lk; l; l &= l - 1) {
+        int from = __builtin_ctzll(l);
+        int ap = f->squares[from], pt = pt_of[ap];
+        Bitboard att = (pt == PAWN ? pawn_attack_table[ap >= 6][from]
+                      : pt == KNIGHT ? knight_attack_table[from]
+                      : cap_sq_bb) & changed;
+        Bitboard add_t = att & victim_mask(f, pt);
+        Bitboard sub_t = att & victim_mask(old, pt);
+        if (add_t) emit_targets_both(f, from, ap, add_t, fl0, flip_xor, add0, &na0, add1, &na1);
+        if (sub_t) emit_targets_both(old, from, ap, sub_t, fl0, flip_xor, sub0, &ns0, sub1, &ns1);
+    }
+    for (Bitboard l = affected_d | affected_o; l; l &= l - 1) {
         int from = __builtin_ctzll(l);
         Bitboard bit = 1ULL << from;
-        int ap = f->squares[from], pt = ap % 6;
-        if (!(sliders & bit)) {
-            Bitboard att = (pt == PAWN ? pawn_attack_table[ap / 6][from] : knight_attack_table[from]) & changed;
-            Bitboard add_t = att & victim_mask(f, pt);
-            Bitboard sub_t = att & victim_mask(old, pt);
-            if (add_t) emit_targets_both(f, from, ap, add_t, fl0, fl1, add0, &na0, add1, &na1);
-            if (sub_t) emit_targets_both(old, from, ap, sub_t, fl0, fl1, sub0, &ns0, sub1, &ns1);
-        } else {
-            Bitboard old_att = slider_attacks(pt, from, old->occ);
-            Bitboard new_att = slider_attacks(pt, from, f->occ);
-            Bitboard add_t = (new_att & f->men & ~(old_att & keep_men)) & victim_mask(f, pt);
-            Bitboard sub_t = (old_att & old->men & ~(new_att & keep_men)) & victim_mask(old, pt);
-            if (add_t) emit_targets_both(f, from, ap, add_t, fl0, fl1, add0, &na0, add1, &na1);
-            if (sub_t) emit_targets_both(old, from, ap, sub_t, fl0, fl1, sub0, &ns0, sub1, &ns1);
+        int ap = f->squares[from], pt = pt_of[ap];
+        Bitboard old_att = 0, new_att = 0;
+        if (affected_d & bit) {
+            old_att |= bishop_attacks(from, old->occ);
+            new_att |= bishop_attacks(from, f->occ);
         }
+        if (affected_o & bit) {
+            old_att |= rook_attacks(from, old->occ);
+            new_att |= rook_attacks(from, f->occ);
+        }
+        Bitboard add_t = (new_att & f->men & ~(old_att & keep_men)) & victim_mask(f, pt);
+        Bitboard sub_t = (old_att & old->men & ~(new_att & keep_men)) & victim_mask(old, pt);
+        if (add_t) emit_targets_both(f, from, ap, add_t, fl0, flip_xor, add0, &na0, add1, &na1);
+        if (sub_t) emit_targets_both(old, from, ap, sub_t, fl0, flip_xor, sub0, &ns0, sub1, &ns1);
     }
     *na0p = na0; *na1p = na1; *ns0p = ns0; *ns1p = ns1;
 }
 
-static int pawn_pairs(const Frame *f, Bitboard changed, int p, uint32_t *out, int n) {
+static inline uint32_t pp_id_from_squares(const Frame *f, int s, int to) {
+    int s1 = s < to ? s : to, s2 = s < to ? to : s;
+    int c1 = f->squares[s1] >= 6, c2 = f->squares[s2] >= 6;
+    int col = ((s2 & 7) - (s1 & 7) + 1) * 6 + (s2 >> 3) - 1;
+    return pp_slot[c1 * 2 + c2][s1 - 8][col];
+}
+
+static int pawn_pairs(const Frame *f, Bitboard changed, uint8_t view, uint32_t *out, int n) {
     Bitboard chp = changed & f->pawns;
     if (!chp) return n;
+    uint32_t vi = view_bits(view);
     Bitboard pawns = f->pawns;
     for (Bitboard left = chp; left; left &= left - 1) {
-        int s = lsb(left), flip = f->view[p];
+        int s = lsb(left);
         pawns &= ~(1ULL << s);  /* Pairs with two changed pawns are emitted once. */
-        unsigned a = (unsigned)((s ^ flip) - 8 + ((f->squares[s] / 6 ^ p) * 48));
         for (Bitboard partners = pawns & pair_files[s]; partners; partners &= partners - 1) {
             int to = lsb(partners);
-            unsigned v = (unsigned)((to ^ flip) - 8 + ((f->squares[to] / 6 ^ p) * 48));
-            unsigned hi = a > v ? a : v, lo = a < v ? a : v;
             assert(n < CAP);
-            out[n++] = hi * (hi - 1) / 2 + lo;
+            uint32_t id = pp_id_from_squares(f, s, to) ^ vi;
+            out[n++] = id;
+            prefetch_aw_init(aw + (size_t)id * WIDTH);
         }
     }
     return n;
 }
 
-static void pawn_pairs_both(const Frame *f, Bitboard changed,
+static void pawn_pairs_both(const Frame *f, Bitboard changed, uint32_t flip_xor,
                             uint32_t *out0, int *n0p, uint32_t *out1, int *n1p) {
     Bitboard chp = changed & f->pawns;
     if (!chp) return;
+    uint32_t vi0 = view_bits(f->view[0]);
     Bitboard pawns = f->pawns;
-    int fl0 = f->view[0], fl1 = f->view[1];
     int n0 = *n0p, n1 = *n1p;
     for (Bitboard left = chp; left; left &= left - 1) {
         int s = lsb(left);
         pawns &= ~(1ULL << s);
-        unsigned cs = (unsigned)(f->squares[s] >= 6);
-        unsigned a0 = (unsigned)((s ^ fl0) - 8 + cs * 48);
-        unsigned a1 = (unsigned)((s ^ fl1) - 8 + (cs ^ 1) * 48);
         for (Bitboard partners = pawns & pair_files[s]; partners; partners &= partners - 1) {
             int to = lsb(partners);
-            unsigned ct = (unsigned)(f->squares[to] >= 6);
-            unsigned v0 = (unsigned)((to ^ fl0) - 8 + ct * 48);
-            unsigned hi0 = a0 > v0 ? a0 : v0, lo0 = a0 < v0 ? a0 : v0;
-            unsigned v1 = (unsigned)((to ^ fl1) - 8 + (ct ^ 1) * 48);
-            unsigned hi1 = a1 > v1 ? a1 : v1, lo1 = a1 < v1 ? a1 : v1;
             assert(n0 < CAP && n1 < CAP);
-            uint32_t id0 = hi0 * (hi0 - 1) / 2 + lo0;
-            uint32_t id1 = hi1 * (hi1 - 1) / 2 + lo1;
+            uint32_t id0 = pp_id_from_squares(f, s, to) ^ vi0;
+            uint32_t id1 = id0 ^ flip_xor;
             out0[n0++] = id0;
             out1[n1++] = id1;
-            const int8_t *q0 = aw + (size_t)id0 * WIDTH, *q1 = aw + (size_t)id1 * WIDTH;
-            __builtin_prefetch(q0, 0, 3); __builtin_prefetch(q0 + 64, 0, 3);
-            __builtin_prefetch(q1, 0, 3); __builtin_prefetch(q1 + 64, 0, 3);
+            prefetch_aw_init(aw + (size_t)id0 * WIDTH);
+            prefetch_aw_init(aw + (size_t)id1 * WIDTH);
         }
     }
     *n0p = n0; *n1p = n1;
@@ -401,8 +553,8 @@ static void psqt_rows_scalar(int16_t *dst, const int16_t *src, const RowOps *o) 
 }
 static void aux_rows_scalar(int16_t *dst, const int16_t *src, const RowOps *o) {
     if (dst != src) memcpy(dst, src, WIDTH * sizeof(int16_t));
-    for (int r = 0; r < o->nadd; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] + aw[(size_t)o->add[r] * WIDTH + active_pack_idx(j)]);
-    for (int r = 0; r < o->nsub; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] - aw[(size_t)o->sub[r] * WIDTH + active_pack_idx(j)]);
+    for (int r = 0; r < o->nadd; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] + ((int)aw[(size_t)o->add[r] * WIDTH + active_pack_idx(j)] - 128));
+    for (int r = 0; r < o->nsub; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] - ((int)aw[(size_t)o->sub[r] * WIDTH + active_pack_idx(j)] - 128));
 }
 
 __attribute__((target("avx2")))
@@ -473,67 +625,119 @@ static void psqt_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
     }
 }
 
-__attribute__((target("avx2")))
+/* Unified offset-128 paired threat update: aw bytes hold (w + 128) in [0, 255].
+ * Adding wrap(128 * (ns - na_eff)) cancels the bias exactly mod 2^16 for any count. */
+static inline int build_aux_pairs(const RowOps *o, const uint8_t **rows, int *n_ss_out, int *has_sa_out, int *n_aa_out) {
+    int ns = o->nsub, na = o->nadd, n = 0;
+    for (int i = 0; i < ns; i++) rows[n++] = aw + (size_t)o->sub[i] * WIDTH;
+    for (int i = 0; i < na; i++) rows[n++] = aw + (size_t)o->add[i] * WIDTH;
+    if (n & 1) rows[n++] = zero_aux_row;
+    int n_ss = ns >> 1;
+    int has_sa = ns & 1;
+    int np = n >> 1;
+    *n_ss_out = n_ss;
+    *has_sa_out = has_sa;
+    *n_aa_out = np - n_ss - has_sa;
+    return n - ns;  /* na_eff */
+}
+
+__attribute__((target("avx2"), noinline))
 static void aux_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
     const int na = o->nadd, ns = o->nsub;
     if (!na && !ns) {
         if (dst != src) memcpy(dst, src, WIDTH * sizeof(int16_t));
         return;
     }
-    const __m256i ones = _mm256_set1_epi8(1);
-    const __m256i bias = _mm256_set1_epi8((char)-128);
-    const __m256i signs = _mm256_set1_epi16((short)-255);  /* bytes {+1, -1} */
+    const uint8_t *rows[2 * CAP + 2];
+    int n_ss, has_sa, n_aa;
+    int na_eff = build_aux_pairs(o, rows, &n_ss, &has_sa, &n_aa);
+    const __m256i corr = _mm256_set1_epi16((int16_t)(uint16_t)((uint32_t)(ns - na_eff) * 128u));
+    const __m256i s_ss = _mm256_set1_epi32((int)0xFFFFFFFFu);
+    const __m256i s_sa = _mm256_set1_epi32((int)0x01FF01FFu);
+    const __m256i s_aa = _mm256_set1_epi32((int)0x01010101u);
     for (int tile = 0; tile < WIDTH; tile += 128) {
+#if defined(__GNUC__) && !defined(__clang__)
+        __asm__("" : "+r"(tile));
+#endif
         v16u16 v[8];
-        for (int k = 0; k < 8; k++) v[k] = (v16u16)_mm256_load_si256((const void *)(src + tile + k * 16));
-        int ia = 0, is = 0;
-        for (; ia + 1 < na; ia += 2) {
-            const int8_t *r0 = aw + (size_t)o->add[ia] * WIDTH + tile;
-            const int8_t *r1 = aw + (size_t)o->add[ia + 1] * WIDTH + tile;
-            for (int k = 0; k < 4; k++) {
-                __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
-                __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
-                __asm__("" : "+x"(w0), "+x"(w1));  /* keep single 256-bit load per row */
-                v[2 * k]     += (v16u16)_mm256_maddubs_epi16(ones, _mm256_unpacklo_epi8(w0, w1));
-                v[2 * k + 1] += (v16u16)_mm256_maddubs_epi16(ones, _mm256_unpackhi_epi8(w0, w1));
+        for (int k = 0; k < 8; k++)
+            v[k] = (v16u16)_mm256_add_epi16(_mm256_load_si256((const void *)(src + tile + k * 16)), corr);
+        const uint8_t **rp = rows;
+        if (tile < WIDTH - 128) {
+            for (int p = 0; p < n_ss; p++, rp += 2) {
+                const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
+                __builtin_prefetch(r0 + 128, 0, 1);
+                __builtin_prefetch(r0 + 192, 0, 1);
+                __builtin_prefetch(r1 + 128, 0, 1);
+                __builtin_prefetch(r1 + 192, 0, 1);
+                for (int k = 0; k < 4; k++) {
+                    __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
+                    __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
+                    __asm__("" : "+x"(w0), "+x"(w1));  /* keep single 256-bit load per row */
+                    v[2 * k]     += (v16u16)_mm256_maddubs_epi16(_mm256_unpacklo_epi8(w0, w1), s_ss);
+                    v[2 * k + 1] += (v16u16)_mm256_maddubs_epi16(_mm256_unpackhi_epi8(w0, w1), s_ss);
+                }
             }
-        }
-        for (; is + 1 < ns; is += 2) {
-            const int8_t *r0 = aw + (size_t)o->sub[is] * WIDTH + tile;
-            const int8_t *r1 = aw + (size_t)o->sub[is + 1] * WIDTH + tile;
-            for (int k = 0; k < 4; k++) {
-                __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
-                __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
-                __asm__("" : "+x"(w0), "+x"(w1));
-                v[2 * k]     -= (v16u16)_mm256_maddubs_epi16(ones, _mm256_unpacklo_epi8(w0, w1));
-                v[2 * k + 1] -= (v16u16)_mm256_maddubs_epi16(ones, _mm256_unpackhi_epi8(w0, w1));
+            if (has_sa) {
+                const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
+                rp += 2;
+                __builtin_prefetch(r0 + 128, 0, 1);
+                __builtin_prefetch(r0 + 192, 0, 1);
+                __builtin_prefetch(r1 + 128, 0, 1);
+                __builtin_prefetch(r1 + 192, 0, 1);
+                for (int k = 0; k < 4; k++) {
+                    __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
+                    __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
+                    __asm__("" : "+x"(w0), "+x"(w1));
+                    v[2 * k]     += (v16u16)_mm256_maddubs_epi16(_mm256_unpacklo_epi8(w0, w1), s_sa);
+                    v[2 * k + 1] += (v16u16)_mm256_maddubs_epi16(_mm256_unpackhi_epi8(w0, w1), s_sa);
+                }
             }
-        }
-        if (ia < na && is < ns) {
-            const int8_t *ra = aw + (size_t)o->add[ia] * WIDTH + tile;
-            const int8_t *rs = aw + (size_t)o->sub[is] * WIDTH + tile;
-            for (int k = 0; k < 4; k++) {
-                __m256i ua = _mm256_xor_si256(_mm256_load_si256((const void *)(ra + k * 32)), bias);
-                __m256i us = _mm256_xor_si256(_mm256_load_si256((const void *)(rs + k * 32)), bias);
-                __asm__("" : "+x"(ua), "+x"(us));
-                v[2 * k]     += (v16u16)_mm256_maddubs_epi16(_mm256_unpacklo_epi8(ua, us), signs);
-                v[2 * k + 1] += (v16u16)_mm256_maddubs_epi16(_mm256_unpackhi_epi8(ua, us), signs);
+            for (int p = 0; p < n_aa; p++, rp += 2) {
+                const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
+                __builtin_prefetch(r0 + 128, 0, 1);
+                __builtin_prefetch(r0 + 192, 0, 1);
+                __builtin_prefetch(r1 + 128, 0, 1);
+                __builtin_prefetch(r1 + 192, 0, 1);
+                for (int k = 0; k < 4; k++) {
+                    __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
+                    __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
+                    __asm__("" : "+x"(w0), "+x"(w1));
+                    v[2 * k]     += (v16u16)_mm256_maddubs_epi16(_mm256_unpacklo_epi8(w0, w1), s_aa);
+                    v[2 * k + 1] += (v16u16)_mm256_maddubs_epi16(_mm256_unpackhi_epi8(w0, w1), s_aa);
+                }
             }
-        } else if (ia < na) {
-            const int8_t *r0 = aw + (size_t)o->add[ia] * WIDTH + tile;
-            for (int k = 0; k < 4; k++) {
-                __m256i w = _mm256_load_si256((const void *)(r0 + k * 32));
-                __asm__("" : "+x"(w));
-                v[2 * k]     += (v16u16)_mm256_srai_epi16(_mm256_unpacklo_epi8(w, w), 8);
-                v[2 * k + 1] += (v16u16)_mm256_srai_epi16(_mm256_unpackhi_epi8(w, w), 8);
+        } else {
+            for (int p = 0; p < n_ss; p++, rp += 2) {
+                const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
+                for (int k = 0; k < 4; k++) {
+                    __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
+                    __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
+                    __asm__("" : "+x"(w0), "+x"(w1));
+                    v[2 * k]     += (v16u16)_mm256_maddubs_epi16(_mm256_unpacklo_epi8(w0, w1), s_ss);
+                    v[2 * k + 1] += (v16u16)_mm256_maddubs_epi16(_mm256_unpackhi_epi8(w0, w1), s_ss);
+                }
             }
-        } else if (is < ns) {
-            const int8_t *r0 = aw + (size_t)o->sub[is] * WIDTH + tile;
-            for (int k = 0; k < 4; k++) {
-                __m256i w = _mm256_load_si256((const void *)(r0 + k * 32));
-                __asm__("" : "+x"(w));
-                v[2 * k]     -= (v16u16)_mm256_srai_epi16(_mm256_unpacklo_epi8(w, w), 8);
-                v[2 * k + 1] -= (v16u16)_mm256_srai_epi16(_mm256_unpackhi_epi8(w, w), 8);
+            if (has_sa) {
+                const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
+                rp += 2;
+                for (int k = 0; k < 4; k++) {
+                    __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
+                    __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
+                    __asm__("" : "+x"(w0), "+x"(w1));
+                    v[2 * k]     += (v16u16)_mm256_maddubs_epi16(_mm256_unpacklo_epi8(w0, w1), s_sa);
+                    v[2 * k + 1] += (v16u16)_mm256_maddubs_epi16(_mm256_unpackhi_epi8(w0, w1), s_sa);
+                }
+            }
+            for (int p = 0; p < n_aa; p++, rp += 2) {
+                const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
+                for (int k = 0; k < 4; k++) {
+                    __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
+                    __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
+                    __asm__("" : "+x"(w0), "+x"(w1));
+                    v[2 * k]     += (v16u16)_mm256_maddubs_epi16(_mm256_unpacklo_epi8(w0, w1), s_aa);
+                    v[2 * k + 1] += (v16u16)_mm256_maddubs_epi16(_mm256_unpackhi_epi8(w0, w1), s_aa);
+                }
             }
         }
         for (int k = 0; k < 8; k++) _mm256_store_si256((void *)(dst + tile + k * 16), (__m256i)v[k]);
@@ -605,68 +809,57 @@ static void psqt_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) 
     }
 }
 
-__attribute__((target("avx512f,avx512bw")))
+__attribute__((target("avx512f,avx512bw"), noinline))
 static void aux_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) {
     const int na = o->nadd, ns = o->nsub;
     if (!na && !ns) {
         if (dst != src) memcpy(dst, src, WIDTH * sizeof(int16_t));
         return;
     }
-    const __m512i ones = _mm512_set1_epi8(1);
-    const __m512i bias = _mm512_set1_epi8((char)-128);
-    const __m512i signs = _mm512_set1_epi16((short)-255);  /* bytes {+1, -1} */
+    const uint8_t *rows[2 * CAP + 2];
+    int n_ss, has_sa, n_aa;
+    int na_eff = build_aux_pairs(o, rows, &n_ss, &has_sa, &n_aa);
+    const __m512i corr = _mm512_set1_epi16((int16_t)(uint16_t)((uint32_t)(ns - na_eff) * 128u));
+    const __m512i s_ss = _mm512_set1_epi32((int)0xFFFFFFFFu);
+    const __m512i s_sa = _mm512_set1_epi32((int)0x01FF01FFu);
+    const __m512i s_aa = _mm512_set1_epi32((int)0x01010101u);
     for (int tile = 0; tile < WIDTH; tile += 512) {
+#if defined(__GNUC__) && !defined(__clang__)
+        __asm__("" : "+r"(tile));
+#endif
         v32u16 v[16];
         for (int k = 0; k < 16; k++)
-            v[k] = (v32u16)_mm512_load_si512((const void *)(src + tile + k * 32));
-        int ia = 0, is = 0;
-        for (; ia + 1 < na; ia += 2) {
-            const int8_t *r0 = aw + (size_t)o->add[ia] * WIDTH + tile;
-            const int8_t *r1 = aw + (size_t)o->add[ia + 1] * WIDTH + tile;
+            v[k] = (v32u16)_mm512_add_epi16(_mm512_load_si512((const void *)(src + tile + k * 32)), corr);
+        const uint8_t **rp = rows;
+        for (int p = 0; p < n_ss; p++, rp += 2) {
+            const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
             for (int k = 0; k < 8; k++) {
                 __m512i w0 = _mm512_load_si512((const void *)(r0 + k * 64));
                 __m512i w1 = _mm512_load_si512((const void *)(r1 + k * 64));
                 __asm__("" : "+v"(w0), "+v"(w1));
-                v[2 * k]     += (v32u16)_mm512_maddubs_epi16(ones, _mm512_unpacklo_epi8(w0, w1));
-                v[2 * k + 1] += (v32u16)_mm512_maddubs_epi16(ones, _mm512_unpackhi_epi8(w0, w1));
+                v[2 * k]     += (v32u16)_mm512_maddubs_epi16(_mm512_unpacklo_epi8(w0, w1), s_ss);
+                v[2 * k + 1] += (v32u16)_mm512_maddubs_epi16(_mm512_unpackhi_epi8(w0, w1), s_ss);
             }
         }
-        for (; is + 1 < ns; is += 2) {
-            const int8_t *r0 = aw + (size_t)o->sub[is] * WIDTH + tile;
-            const int8_t *r1 = aw + (size_t)o->sub[is + 1] * WIDTH + tile;
+        if (has_sa) {
+            const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
+            rp += 2;
             for (int k = 0; k < 8; k++) {
                 __m512i w0 = _mm512_load_si512((const void *)(r0 + k * 64));
                 __m512i w1 = _mm512_load_si512((const void *)(r1 + k * 64));
                 __asm__("" : "+v"(w0), "+v"(w1));
-                v[2 * k]     -= (v32u16)_mm512_maddubs_epi16(ones, _mm512_unpacklo_epi8(w0, w1));
-                v[2 * k + 1] -= (v32u16)_mm512_maddubs_epi16(ones, _mm512_unpackhi_epi8(w0, w1));
+                v[2 * k]     += (v32u16)_mm512_maddubs_epi16(_mm512_unpacklo_epi8(w0, w1), s_sa);
+                v[2 * k + 1] += (v32u16)_mm512_maddubs_epi16(_mm512_unpackhi_epi8(w0, w1), s_sa);
             }
         }
-        if (ia < na && is < ns) {
-            const int8_t *ra = aw + (size_t)o->add[ia] * WIDTH + tile;
-            const int8_t *rs = aw + (size_t)o->sub[is] * WIDTH + tile;
+        for (int p = 0; p < n_aa; p++, rp += 2) {
+            const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
             for (int k = 0; k < 8; k++) {
-                __m512i ua = _mm512_xor_si512(_mm512_load_si512((const void *)(ra + k * 64)), bias);
-                __m512i us = _mm512_xor_si512(_mm512_load_si512((const void *)(rs + k * 64)), bias);
-                __asm__("" : "+v"(ua), "+v"(us));
-                v[2 * k]     += (v32u16)_mm512_maddubs_epi16(_mm512_unpacklo_epi8(ua, us), signs);
-                v[2 * k + 1] += (v32u16)_mm512_maddubs_epi16(_mm512_unpackhi_epi8(ua, us), signs);
-            }
-        } else if (ia < na) {
-            const int8_t *r0 = aw + (size_t)o->add[ia] * WIDTH + tile;
-            for (int k = 0; k < 8; k++) {
-                __m512i w = _mm512_load_si512((const void *)(r0 + k * 64));
-                __asm__("" : "+v"(w));
-                v[2 * k]     += (v32u16)_mm512_srai_epi16(_mm512_unpacklo_epi8(w, w), 8);
-                v[2 * k + 1] += (v32u16)_mm512_srai_epi16(_mm512_unpackhi_epi8(w, w), 8);
-            }
-        } else if (is < ns) {
-            const int8_t *r0 = aw + (size_t)o->sub[is] * WIDTH + tile;
-            for (int k = 0; k < 8; k++) {
-                __m512i w = _mm512_load_si512((const void *)(r0 + k * 64));
-                __asm__("" : "+v"(w));
-                v[2 * k]     -= (v32u16)_mm512_srai_epi16(_mm512_unpacklo_epi8(w, w), 8);
-                v[2 * k + 1] -= (v32u16)_mm512_srai_epi16(_mm512_unpackhi_epi8(w, w), 8);
+                __m512i w0 = _mm512_load_si512((const void *)(r0 + k * 64));
+                __m512i w1 = _mm512_load_si512((const void *)(r1 + k * 64));
+                __asm__("" : "+v"(w0), "+v"(w1));
+                v[2 * k]     += (v32u16)_mm512_maddubs_epi16(_mm512_unpacklo_epi8(w0, w1), s_aa);
+                v[2 * k + 1] += (v32u16)_mm512_maddubs_epi16(_mm512_unpackhi_epi8(w0, w1), s_aa);
             }
         }
         for (int k = 0; k < 16; k++)
@@ -712,8 +905,8 @@ static void psqt_cached(Frame *f, int p) {
     int na = 0, ns = 0;
     for (uint64_t diff = square_diff(e->squares, f->squares); diff; diff &= diff - 1) {
         int sq = __builtin_ctzll(diff), before = e->squares[sq], after = f->squares[sq];
-        if (before != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], before, sq, p); sub[ns++] = id; __builtin_prefetch(pw + (size_t)id * WIDTH, 0, 3); }
-        if (after != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], after, sq, p); add[na++] = id; __builtin_prefetch(pw + (size_t)id * WIDTH, 0, 3); }
+        if (before != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], before, sq, p); sub[ns++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
+        if (after != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], after, sq, p); add[na++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
     }
     RowOps ops = {add, sub, na, ns};
     psqt_rows(e->acc, e->acc, &ops);
@@ -723,13 +916,14 @@ static void psqt_cached(Frame *f, int p) {
 
 static void threats_scratch(Frame *f, int p) {
     uint32_t add[CAP];
-    int fl = f->view[p], n = 0;
+    uint8_t view = f->view[p];
+    int n = 0;
     for (Bitboard l = f->men; l; l &= l - 1) {
         int from = __builtin_ctzll(l), ap = f->squares[from];
-        Bitboard t = attacks(ap, from, f->occ) & victim_mask(f, ap % 6);
-        if (t) n = emit_targets_one(f, from, ap, t, p, fl, add, n);
+        Bitboard t = attacks(ap, from, f->occ) & victim_mask(f, pt_of[ap]);
+        if (t) n = emit_targets_one(f, from, ap, t, view, add, n);
     }
-    n = pawn_pairs(f, f->pawns, p, add, n);
+    n = pawn_pairs(f, f->pawns, view, add, n);
     RowOps ops = {add, NULL, n, 0};
     aux_rows(f->thr[p], zero_acc, &ops);
 }
@@ -752,20 +946,47 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
     }
 
     uint64_t changed = 0;
-    Bitboard affected_u = 0;
+    Bitboard affected_lk = 0, affected_d = 0, affected_o = 0, cap_sq_bb = 0;
     if (old) {
         changed = square_diff(old->squares, b->piece_on);
+        Bitboard occ_changed = old->occ ^ f->occ;
+        Bitboard cap_changed = changed & ~occ_changed;
+        bool single_cap = cap_changed && !(cap_changed & (cap_changed - 1));
+        Bitboard cap_d = 0, cap_o = 0;
         for (Bitboard c = changed; c; c &= c - 1) {
             int sq = __builtin_ctzll(c);
-            affected_u |= (knight_attack_table[sq] & old->knights)
-                        | (pawn_attack_table[1][sq] & old->wpawns)
-                        | (pawn_attack_table[0][sq] & old->bpawns);
-            if (bishop_empty_attacks[sq] & old->diag)
-                affected_u |= bishop_attacks(sq, old->occ) & old->diag;
-            if (rook_empty_attacks[sq] & old->orth)
-                affected_u |= rook_attacks(sq, old->occ) & old->orth;
+            affected_lk |= (knight_attack_table[sq] & old->knights)
+                         | (pawn_attack_table[1][sq] & old->wpawns)
+                         | (pawn_attack_table[0][sq] & old->bpawns);
+            if (occ_changed & (1ULL << sq)) {
+                if (bishop_empty_attacks[sq] & old->diag)
+                    affected_d |= bishop_attacks(sq, old->occ) & old->diag;
+                if (rook_empty_attacks[sq] & old->orth)
+                    affected_o |= rook_attacks(sq, old->occ) & old->orth;
+            } else {
+                if (bishop_empty_attacks[sq] & old->diag)
+                    cap_d |= bishop_attacks(sq, old->occ) & old->diag;
+                if (rook_empty_attacks[sq] & old->orth)
+                    cap_o |= rook_attacks(sq, old->occ) & old->orth;
+            }
         }
-        affected_u &= ~changed;
+        if (single_cap) {
+            cap_sq_bb = cap_changed;
+            /* Sliders hitting only the occupied capture square need no x-ray recompute;
+             * promote a queen only if it hits cap_sq on its other axis. */
+            Bitboard orig_d = affected_d, orig_o = affected_o;
+            Bitboard cap_miss_d = cap_d & ~orig_d;
+            Bitboard cap_miss_o = cap_o & ~orig_o;
+            affected_lk |= (cap_miss_d | cap_miss_o) & ~(orig_d | orig_o);
+            affected_o |= cap_miss_o & orig_d;
+            affected_d |= cap_miss_d & orig_o;
+        } else {
+            affected_d |= cap_d;
+            affected_o |= cap_o;
+        }
+        affected_lk &= ~changed;
+        affected_d &= ~changed;
+        affected_o &= ~changed;
     }
 
     /* Piece-square part. */
@@ -775,8 +996,8 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
             int na = 0, ns = 0;
             for (uint64_t left = changed; left; left &= left - 1) {
                 int sq = __builtin_ctzll(left), before = old->squares[sq], after = b->piece_on[sq];
-                if (before != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], before, sq, p); sub[ns++] = id; __builtin_prefetch(pw + (size_t)id * WIDTH, 0, 3); }
-                if (after != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], after, sq, p); add[na++] = id; __builtin_prefetch(pw + (size_t)id * WIDTH, 0, 3); }
+                if (before != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], before, sq, p); sub[ns++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
+                if (after != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], after, sq, p); add[na++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
             }
             RowOps ops = {add, sub, na, ns};
             psqt_rows(f->psqt[p], old->psqt[p], &ops);
@@ -787,13 +1008,15 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
         }
     }
 
-    /* Threat part: share bitboard scanning across both perspectives when neither king flipped. */
+    /* Threat part: share bitboard scanning and 4-row orbit lookups across both perspectives. */
     if (old && old->view[0] == f->view[0] && old->view[1] == f->view[1]) {
         uint32_t add0[CAP + 1], sub0[CAP + 1], add1[CAP + 1], sub1[CAP + 1];
         int na0 = 0, ns0 = 0, na1 = 0, ns1 = 0;
-        edge_deltas_both(f, old, changed, affected_u, add0, &na0, add1, &na1, sub0, &ns0, sub1, &ns1);
-        pawn_pairs_both(f, changed, add0, &na0, add1, &na1);
-        pawn_pairs_both(old, changed, sub0, &ns0, sub1, &ns1);
+        uint32_t flip_xor = ((f->view[0] ^ f->view[1]) & 4u) ? 3u : 1u;
+        edge_deltas_both(f, old, changed, affected_lk, affected_d, affected_o, cap_sq_bb, flip_xor,
+                         add0, &na0, add1, &na1, sub0, &ns0, sub1, &ns1);
+        pawn_pairs_both(f, changed, flip_xor, add0, &na0, add1, &na1);
+        pawn_pairs_both(old, changed, flip_xor, sub0, &ns0, sub1, &ns1);
         RowOps ops0 = {add0, sub0, na0, ns0};
         RowOps ops1 = {add1, sub1, na1, ns1};
         aux_rows(f->thr[0], old->thr[0], &ops0);
@@ -803,9 +1026,10 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
             if (old && old->view[p] == f->view[p]) {
                 uint32_t add[CAP], sub[CAP];
                 int na = 0, ns = 0;
-                edge_deltas_one(f, old, changed, affected_u, p, add, &na, sub, &ns);
-                na = pawn_pairs(f, changed, p, add, na);
-                ns = pawn_pairs(old, changed, p, sub, ns);
+                edge_deltas_one(f, old, changed, affected_lk, affected_d, affected_o, cap_sq_bb,
+                                f->view[p], add, &na, sub, &ns);
+                na = pawn_pairs(f, changed, f->view[p], add, na);
+                ns = pawn_pairs(old, changed, f->view[p], sub, ns);
                 RowOps ops = {add, sub, na, ns};
                 aux_rows(f->thr[p], old->thr[p], &ops);
             } else {
@@ -1381,8 +1605,10 @@ bool net_load(const unsigned char *bytes, size_t count) {
         memcpy(&v, bytes + i, 4);
         if (!isfinite(v)) return false;
     }
+    feature_tables();
+    const size_t packed_total = PACKED_AUX_BYTES + PSQT_BYTES + WIDTH * 2;
     const size_t page = (size_t)2 << 20;
-    size_t size = (count + page - 1) & ~(page - 1);
+    size_t size = (packed_total + page - 1) & ~(page - 1);
     unsigned char *fresh = rv_aligned_alloc(page, size);
     if (!fresh) return false;
 #ifdef __linux__
@@ -1401,16 +1627,53 @@ bool net_load(const unsigned char *bytes, size_t count) {
         col[j] = permute ? neuron_order[j] : (uint16_t)j;
         col[j + HALF] = (uint16_t)(col[j] + HALF);
     }
-    for (size_t r = 0; r < AUX; r++) {
-        const int8_t *src = (const int8_t *)bytes + r * WIDTH;
-        int8_t *dst = (int8_t *)fresh + r * WIDTH;
-        for (int j = 0; j < WIDTH; j++) dst[j] = src[col[j]];
+    /* Threat rows packed into 4-row (perspective, mirror) orbits XORed with 0x80. */
+    for (int ca = 0; ca < 5; ca++) {
+        for (int cv = 0; cv < 12; cv++) {
+            if (orbit_base[ca][cv] < 0) continue;
+            for (int cf = 0; cf < 64; cf++) {
+                if (cf & 4) continue;
+                if (ca == PAWN && (cf < 8 || cf >= 56)) continue;
+                int cf32 = ((cf >> 3) << 2) | (cf & 3);
+                for (Bitboard bb = empty_attacks[ea_idx[ca]][cf]; bb; bb &= bb - 1) {
+                    int ct = __builtin_ctzll(bb);
+                    uint32_t orbit = (uint32_t)orbit_base[ca][cv] + orbit_lut2[ca][cf32][ct];
+                    for (uint32_t vi = 0; vi < 4; vi++) {
+                        int cp = (int)(vi & 1u), cm = (int)((vi >> 1) & 1u);
+                        int vflip = (cp ? 56 : 0) ^ (cm ? 7 : 0);
+                        int va = ca + cp * 6;
+                        int vv = pt_of[cv] + ((cv >= 6) ^ cp) * 6;
+                        int vf = cf ^ vflip, vt = ct ^ vflip;
+                        if (key_dup[va][vv] && vf < vt) {
+                            int ta = va; va = vv; vv = ta;
+                            int tf = vf; vf = vt; vt = tf;
+                        }
+                        uint8_t *dst = fresh + (size_t)orbit_slot_id(orbit, vi) * WIDTH;
+                        if (pt_of[vv] == PAWN && (vt < 8 || vt >= 56)) {
+                            memset(dst, 0x80, WIDTH);
+                        } else {
+                            const uint8_t *src = bytes + (size_t)raw_threat_id(va, vf, vv, vt) * WIDTH;
+                            for (int j = 0; j < WIDTH; j++) dst[j] = (uint8_t)(src[col[j]] ^ 0x80u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /* Pawn-pair rows packed right after threat orbits. */
+    for (uint32_t local_orb = 0; local_orb < PP_ORBITS; local_orb++) {
+        uint32_t orbit = THREAT_ORBITS + local_orb;
+        for (uint32_t vi = 0; vi < 4; vi++) {
+            const uint8_t *src = bytes + (size_t)pp_rep_ids[local_orb][vi] * WIDTH;
+            uint8_t *dst = fresh + (size_t)orbit_slot_id(orbit, vi) * WIDTH;
+            for (int j = 0; j < WIDTH; j++) dst[j] = (uint8_t)(src[col[j]] ^ 0x80u);
+        }
     }
     for (size_t r = 0; r < PSQT + 1; r++) {   /* piece-square rows and the bias row */
         int16_t src[WIDTH], dst[WIDTH];
         memcpy(src, bytes + AUX_BYTES + r * WIDTH * 2, sizeof src);
         for (int j = 0; j < WIDTH; j++) dst[j] = src[col[active_pack_idx(j)]];
-        memcpy(fresh + AUX_BYTES + r * WIDTH * 2, dst, sizeof dst);
+        memcpy(fresh + PACKED_AUX_BYTES + r * WIDTH * 2, dst, sizeof dst);
     }
 #ifdef __linux__
     (void)mlock(fresh, size);              /* best-effort pin if RLIMIT_MEMLOCK permits */
@@ -1436,10 +1699,9 @@ bool net_load(const unsigned char *bytes, size_t count) {
     rv_aligned_free(data);
     data = fresh;
     data_size = size;
-    aw = (const int8_t *)data;
-    pw = (const int16_t *)(data + AUX_BYTES);
-    bias = (const int16_t *)(data + BIAS_OFFSET);
-    feature_tables();
+    aw = (const uint8_t *)data;
+    pw = (const int16_t *)(data + PACKED_AUX_BYTES);
+    bias = (const int16_t *)(data + PACKED_BIAS_OFF);
     psqt_rows = psqt_rows_scalar;
     aux_rows = aux_rows_scalar;
     forward = forward_scalar;

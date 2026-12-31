@@ -56,11 +56,16 @@ static void test_pair_features(void) {
                     count++;
                 }
             uint32_t ids[CAP];
-            int n = pawn_pairs(&f, changed, p, ids, 0);
+            int n = pawn_pairs(&f, changed, f.view[p], ids, 0);
             assert(n == count);
             for (int i = 0; i < n; i++) {
-                assert(ids[i] < 4560 && expected[ids[i]]);
-                expected[ids[i]] = false;
+                assert(ids[i] >= THREAT_ORBITS * 4 && ids[i] < PACKED_AUX);
+                uint32_t orb = (ids[i] >> 2) - THREAT_ORBITS;
+                uint32_t odd = (ids[i] >> 2) & 1u;
+                uint32_t vi = (ids[i] & 3u) ^ (odd << 1);
+                uint32_t raw_id = pp_rep_ids[orb][vi];
+                assert(raw_id < 4560 && expected[raw_id]);
+                expected[raw_id] = false;
             }
         }
     }
