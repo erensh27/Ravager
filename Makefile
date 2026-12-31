@@ -9,9 +9,15 @@
 
 CC       ?= gcc
 CFLAGS   ?= -O3 -std=c11
-override CFLAGS += -Wall -Wextra -Wno-unused-parameter -Wno-missing-braces -pthread
+override CFLAGS += -Wall -Wextra -Wno-unused-parameter -Wno-missing-braces -pthread -DNDEBUG -fno-stack-protector
 CPPFLAGS += -Isrc -Innue
 LDLIBS   += -lm
+
+UNAME_S := $(shell uname -s 2>/dev/null)
+ifeq ($(UNAME_S),Linux)
+override CFLAGS  += -fno-pie
+override LDFLAGS += -no-pie
+endif
 
 ARCH_FLAGS     ?= -march=native
 PORTABLE_FLAGS := -march=x86-64-v3 -mtune=generic
@@ -49,7 +55,7 @@ WINDOWS := ravager-windows-x64-avx2.exe
 all: $(TARGET)
 
 ifeq ($(PGO),1)
-PGO_BASE_CFLAGS := $(filter-out -Wall -Wextra -Wno-unused-parameter -Wno-missing-braces -pthread $(ARCH_FLAGS),$(CFLAGS))
+PGO_BASE_CFLAGS := $(filter-out -Wall -Wextra -Wno-unused-parameter -Wno-missing-braces -pthread -DNDEBUG -fno-stack-protector -fno-pie $(ARCH_FLAGS),$(CFLAGS))
 $(TARGET):
 	@rm -rf "$(PGO_DIR)" $(OBJ) $(DEP) $(TARGET)
 	@mkdir -p "$(PGO_DIR)"
@@ -90,7 +96,7 @@ release:
 	strip $(RELEASE)
 
 windows: $(SRC) $(wildcard src/*.h src/tb/*.h nnue/*.h) $(EVALFILE)
-	x86_64-w64-mingw32-gcc $(CPPFLAGS) -O3 -std=c11 -pthread $(PORTABLE_FLAGS) \
+	x86_64-w64-mingw32-gcc $(CPPFLAGS) -O3 -std=c11 -pthread -DNDEBUG -fno-stack-protector $(PORTABLE_FLAGS) \
 		-o $(WINDOWS) $(SRC) $(LDLIBS) -static -s
 
 bench: $(TARGET)
