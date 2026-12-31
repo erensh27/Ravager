@@ -938,6 +938,8 @@ static CacheEntry *psqt_cache_sync(const uint8_t squares[64], int p, int bucket,
     return e;
 }
 
+/* Fall back to dual-perspective scratch rebuild when >= 8 squares changed or
+ * both king mirrors flipped, avoiding dual-board delta scans and old-bucket syncs. */
 static void threats_scratch(Frame *f, int p, const int16_t *base) {
     uint32_t add[CAP];
     uint8_t view = f->view[p];
@@ -950,6 +952,23 @@ static void threats_scratch(Frame *f, int p, const int16_t *base) {
     n = pawn_pairs(f, f->pawns, view, add, n);
     RowOps ops = {add, NULL, n, 0};
     aux_rows(f->acc[p], base, &ops);
+}
+
+static void threats_scratch_both(Frame *f, const int16_t *base0, const int16_t *base1) {
+    uint32_t add0[CAP], add1[CAP];
+    int n0 = 0, n1 = 0;
+    uint32_t flip_xor = ((f->view[0] ^ f->view[1]) & 4u) ? 3u : 1u;
+    uint8_t fl0 = f->view[0];
+    for (Bitboard l = f->men; l; l &= l - 1) {
+        int from = __builtin_ctzll(l), ap = f->squares[from];
+        Bitboard t = attacks(ap, from, f->occ) & victim_mask(f, pt_of[ap]);
+        if (t) emit_targets_both(f, from, ap, t, fl0, flip_xor, add0, &n0, add1, &n1);
+    }
+    pawn_pairs_both(f, f->pawns, flip_xor, add0, &n0, add1, &n1);
+    RowOps ops0 = {add0, NULL, n0, 0};
+    RowOps ops1 = {add1, NULL, n1, 0};
+    aux_rows(f->acc[0], base0, &ops0);
+    aux_rows(f->acc[1], base1, &ops1);
 }
 
 static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cache) {
@@ -970,53 +989,74 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
     }
 
     uint64_t changed = 0;
-    Bitboard affected_lk = 0, affected_d = 0, affected_o = 0, cap_sq_bb = 0;
+    bool use_scratch = !old;
     if (old) {
         changed = square_diff(old->squares, b->piece_on);
-        Bitboard occ_changed = old->occ ^ f->occ;
-        Bitboard cap_changed = changed & ~occ_changed;
-        bool single_cap = cap_changed && !(cap_changed & (cap_changed - 1));
-        Bitboard cap_d = 0, cap_o = 0;
-        for (Bitboard c = changed; c; c &= c - 1) {
-            int sq = __builtin_ctzll(c);
-            affected_lk |= (knight_attack_table[sq] & old->knights)
-                         | (pawn_attack_table[1][sq] & old->wpawns)
-                         | (pawn_attack_table[0][sq] & old->bpawns);
-            if (occ_changed & (1ULL << sq)) {
-                if (bishop_empty_attacks[sq] & old->diag)
-                    affected_d |= bishop_attacks(sq, old->occ) & old->diag;
-                if (rook_empty_attacks[sq] & old->orth)
-                    affected_o |= rook_attacks(sq, old->occ) & old->orth;
+        if (__builtin_popcountll(changed) >= 8 ||
+            (old->view[0] != f->view[0] && old->view[1] != f->view[1]))
+            use_scratch = true;
+    }
+
+    if (use_scratch) {
+        const int16_t *base[2];
+        for (int p = 0; p < 2; p++) {
+            if (use_cache) {
+                base[p] = psqt_cache_sync(f->squares, p, f->bucket[p], f->view[p])->acc;
             } else {
-                if (bishop_empty_attacks[sq] & old->diag)
-                    cap_d |= bishop_attacks(sq, old->occ) & old->diag;
-                if (rook_empty_attacks[sq] & old->orth)
-                    cap_o |= rook_attacks(sq, old->occ) & old->orth;
+                psqt_scratch(f, p);
+                base[p] = f->acc[p];
             }
         }
-        if (single_cap) {
-            cap_sq_bb = cap_changed;
-            /* Sliders hitting only the occupied capture square need no x-ray recompute;
-             * promote a queen only if it hits cap_sq on its other axis. */
-            Bitboard orig_d = affected_d, orig_o = affected_o;
-            Bitboard cap_miss_d = cap_d & ~orig_d;
-            Bitboard cap_miss_o = cap_o & ~orig_o;
-            affected_lk |= (cap_miss_d | cap_miss_o) & ~(orig_d | orig_o);
-            affected_o |= cap_miss_o & orig_d;
-            affected_d |= cap_miss_d & orig_o;
-        } else {
-            affected_d |= cap_d;
-            affected_o |= cap_o;
-        }
-        affected_lk &= ~changed;
-        affected_d &= ~changed;
-        affected_o &= ~changed;
+        threats_scratch_both(f, base[0], base[1]);
+        f->ready = true;
+        f->output_mask = 0;
+        return;
     }
+
+    Bitboard affected_lk = 0, affected_d = 0, affected_o = 0, cap_sq_bb = 0;
+    Bitboard occ_changed = old->occ ^ f->occ;
+    Bitboard cap_changed = changed & ~occ_changed;
+    bool single_cap = cap_changed && !(cap_changed & (cap_changed - 1));
+    Bitboard cap_d = 0, cap_o = 0;
+    for (Bitboard c = changed; c; c &= c - 1) {
+        int sq = __builtin_ctzll(c);
+        affected_lk |= (knight_attack_table[sq] & old->knights)
+                     | (pawn_attack_table[1][sq] & old->wpawns)
+                     | (pawn_attack_table[0][sq] & old->bpawns);
+        if (occ_changed & (1ULL << sq)) {
+            if (bishop_empty_attacks[sq] & old->diag)
+                affected_d |= bishop_attacks(sq, old->occ) & old->diag;
+            if (rook_empty_attacks[sq] & old->orth)
+                affected_o |= rook_attacks(sq, old->occ) & old->orth;
+        } else {
+            if (bishop_empty_attacks[sq] & old->diag)
+                cap_d |= bishop_attacks(sq, old->occ) & old->diag;
+            if (rook_empty_attacks[sq] & old->orth)
+                cap_o |= rook_attacks(sq, old->occ) & old->orth;
+        }
+    }
+    if (single_cap) {
+        cap_sq_bb = cap_changed;
+        /* Sliders hitting only the occupied capture square need no x-ray recompute;
+         * promote a queen only if it hits cap_sq on its other axis. */
+        Bitboard orig_d = affected_d, orig_o = affected_o;
+        Bitboard cap_miss_d = cap_d & ~orig_d;
+        Bitboard cap_miss_o = cap_o & ~orig_o;
+        affected_lk |= (cap_miss_d | cap_miss_o) & ~(orig_d | orig_o);
+        affected_o |= cap_miss_o & orig_d;
+        affected_d |= cap_miss_d & orig_o;
+    } else {
+        affected_d |= cap_d;
+        affected_o |= cap_o;
+    }
+    affected_lk &= ~changed;
+    affected_d &= ~changed;
+    affected_o &= ~changed;
 
     /* Piece-square part merged into the single accumulator per perspective. */
     const int16_t *thr_src[2];
     for (int p = 0; p < 2; p++) {
-        if (old && old->view[p] == f->view[p] && old->bucket[p] == f->bucket[p]) {
+        if (old->view[p] == f->view[p] && old->bucket[p] == f->bucket[p]) {
             uint32_t add[64], sub[64];
             int na = 0, ns = 0;
             for (uint64_t left = changed; left; left &= left - 1) {
@@ -1031,7 +1071,7 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
             } else {
                 thr_src[p] = old->acc[p];
             }
-        } else if (old && old->view[p] == f->view[p] && use_cache) {
+        } else if (old->view[p] == f->view[p] && use_cache) {
             /* Same mirror, new king bucket: apply (new_psqt - old_psqt) from bucket caches. */
             CacheEntry *e_old = psqt_cache_sync(old->squares, p, old->bucket[p], old->view[p]);
             CacheEntry *e_new = psqt_cache_sync(f->squares, p, f->bucket[p], f->view[p]);
@@ -1046,7 +1086,7 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
     }
 
     /* Threat part: share bitboard scanning and 4-row orbit lookups across both perspectives. */
-    if (old && old->view[0] == f->view[0] && old->view[1] == f->view[1]) {
+    if (old->view[0] == f->view[0] && old->view[1] == f->view[1]) {
         uint32_t add0[CAP + 1], sub0[CAP + 1], add1[CAP + 1], sub1[CAP + 1];
         int na0 = 0, ns0 = 0, na1 = 0, ns1 = 0;
         uint32_t flip_xor = ((f->view[0] ^ f->view[1]) & 4u) ? 3u : 1u;
@@ -1060,7 +1100,7 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
         aux_rows(f->acc[1], thr_src[1], &ops1);
     } else {
         for (int p = 0; p < 2; p++) {
-            if (old && old->view[p] == f->view[p]) {
+            if (old->view[p] == f->view[p]) {
                 uint32_t add[CAP], sub[CAP];
                 int na = 0, ns = 0;
                 edge_deltas_one(f, old, changed, affected_lk, affected_d, affected_o, cap_sq_bb,
