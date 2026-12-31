@@ -17,6 +17,7 @@ static void test_rows(void) {
                 scalar(expected, src, &o);
                 for (int tier = 0; tier < 2; tier++) {
                     if (!__builtin_cpu_supports("avx2")) continue;
+                    if (aux && (bool)tier != net_avx512_pack) continue;
                     if (tier && !(__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw"))) continue;
                     void (*kernel)(int16_t *, const int16_t *, const RowOps *) = tier
                         ? (aux ? aux_rows_avx512 : psqt_rows_avx512)
@@ -75,11 +76,14 @@ static void verify(Board *b) {
     assert(net_eval(b, false) == score);
     assert(net_eval(b, false) == score);  /* Repeated reads use the cached head. */
     assert(net_eval(b, true) == score);
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
+    if (!net_avx512_pack && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
         assert(forward_avx2(f, b) == score);
-    if (__builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
+    if (!net_avx512_pack && __builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
         assert(forward_avxvnni(f, b) == score);
-    if (__builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512bw") &&
+    if (net_avx512_pack && __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma"))
+        assert(forward_avx512(f, b) == score);
+    if (net_avx512_pack && __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512bw") &&
         __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma"))
         assert(forward_vnni(f, b) == score);
     checked++;
@@ -111,7 +115,7 @@ static void visit(Board *b, int depth) {
 static void test_groups(void) {
     if (!__builtin_cpu_supports("avx2")) return;
     _Alignas(32) uint8_t x[WIDTH];
-    uint16_t idx[256];
+    uint8_t idx[256 + 16];
     for (unsigned mask = 0; mask < 256; mask++) {
         memset(x, 0, sizeof x);
         for (int g = 0; g < 256; g++)

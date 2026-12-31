@@ -57,11 +57,11 @@ static size_t data_size;
 static const int8_t *aw;              /* threat/pawn-pair rows */
 static const int16_t *pw, *bias;      /* piece-square rows, biases */
 static _Alignas(64) int8_t w1[8][32768];
-static _Alignas(64) int8_t w1_vnni[8][32768];
 static bool w1_pair_safe[8];
+static bool net_avx512_pack;
 static _Alignas(64) float b1[8][32], w2[8][32][64], b2[8][64], w3[8][32], b3[8];
 static _Alignas(64) const int16_t zero_acc[WIDTH];
-static _Alignas(16) uint16_t group_indices[256][8];
+static _Alignas(16) uint8_t group_indices[256][8];
 static uint64_t network_generation;
 const char *net_tier = "scalar";
 
@@ -138,7 +138,7 @@ static void feature_tables(void) {
     for (unsigned mask = 0; mask < 256; mask++) {
         int n = 0;
         for (unsigned bits = mask; bits; bits &= bits - 1)
-            group_indices[mask][n++] = (uint16_t)__builtin_ctz(bits);
+            group_indices[mask][n++] = (uint8_t)__builtin_ctz(bits);
     }
     uint32_t global = 0;
     for (int p = 0; p < 12; p++) {
@@ -371,10 +371,27 @@ typedef struct { const uint32_t *add, *sub; int nadd, nsub; } RowOps;
 typedef uint16_t v16u16 __attribute__((vector_size(32)));
 typedef uint16_t v32u16 __attribute__((vector_size(64)));
 
-/* Swap 8-element chunks 1 and 2 inside each 32-element block so packus_epi16
+/* Swap 8-element chunks 1 and 2 inside each 32-element block so AVX2 packus_epi16
  * outputs natural order without a cross-lane permute. */
 static inline int pack_idx(int j) {
     return (j & ~31) | ((j & 8) << 1) | ((j & 16) >> 1) | (j & 7);
+}
+
+/* Reorder 8-element chunks inside each 64-element block as [0,2,4,6,1,3,5,7] so
+ * AVX-512 unpacklo/hi_epi8 and packus_epi16 both land in place with zero shuffles. */
+static inline int pack_idx_avx512(int j) {
+    return (j & ~63) | ((j & 24) << 1) | ((j & 32) >> 2) | (j & 7);
+}
+
+static inline int active_pack_idx(int j) {
+    return net_avx512_pack ? pack_idx_avx512(j) : pack_idx(j);
+}
+
+/* Inverse of active_pack_idx(): slot holding natural element i. */
+static inline int active_unpack_idx(int i) {
+    return net_avx512_pack
+        ? (i & ~63) | ((i & 8) << 2) | ((i & 48) >> 1) | (i & 7)
+        : pack_idx(i);
 }
 
 static void psqt_rows_scalar(int16_t *dst, const int16_t *src, const RowOps *o) {
@@ -384,8 +401,8 @@ static void psqt_rows_scalar(int16_t *dst, const int16_t *src, const RowOps *o) 
 }
 static void aux_rows_scalar(int16_t *dst, const int16_t *src, const RowOps *o) {
     if (dst != src) memcpy(dst, src, WIDTH * sizeof(int16_t));
-    for (int r = 0; r < o->nadd; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] + aw[(size_t)o->add[r] * WIDTH + pack_idx(j)]);
-    for (int r = 0; r < o->nsub; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] - aw[(size_t)o->sub[r] * WIDTH + pack_idx(j)]);
+    for (int r = 0; r < o->nadd; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] + aw[(size_t)o->add[r] * WIDTH + active_pack_idx(j)]);
+    for (int r = 0; r < o->nsub; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] - aw[(size_t)o->sub[r] * WIDTH + active_pack_idx(j)]);
 }
 
 __attribute__((target("avx2")))
@@ -441,18 +458,18 @@ static void psqt_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
         }
         return;
     }
-    for (int tile = 0; tile < WIDTH; tile += 128) {
-        v16u16 v[8];
-        for (int k = 0; k < 8; k++) v[k] = (v16u16)_mm256_load_si256((const void *)(src + tile + k * 16));
+    for (int tile = 0; tile < WIDTH; tile += 256) {
+        v16u16 v[16];
+        for (int k = 0; k < 16; k++) v[k] = (v16u16)_mm256_load_si256((const void *)(src + tile + k * 16));
         for (int r = 0; r < o->nadd; r++) {
             const int16_t *row = pw + (size_t)o->add[r] * WIDTH + tile;
-            for (int k = 0; k < 8; k++) v[k] += (v16u16)_mm256_load_si256((const void *)(row + k * 16));
+            for (int k = 0; k < 16; k++) v[k] += (v16u16)_mm256_load_si256((const void *)(row + k * 16));
         }
         for (int r = 0; r < o->nsub; r++) {
             const int16_t *row = pw + (size_t)o->sub[r] * WIDTH + tile;
-            for (int k = 0; k < 8; k++) v[k] -= (v16u16)_mm256_load_si256((const void *)(row + k * 16));
+            for (int k = 0; k < 16; k++) v[k] -= (v16u16)_mm256_load_si256((const void *)(row + k * 16));
         }
-        for (int k = 0; k < 8; k++) _mm256_store_si256((void *)(dst + tile + k * 16), (__m256i)v[k]);
+        for (int k = 0; k < 16; k++) _mm256_store_si256((void *)(dst + tile + k * 16), (__m256i)v[k]);
     }
 }
 
@@ -573,18 +590,18 @@ static void psqt_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) 
         }
         return;
     }
-    for (int tile = 0; tile < WIDTH; tile += 256) {
-        v32u16 v[8];
-        for (int k = 0; k < 8; k++) v[k] = (v32u16)_mm512_load_si512((const void *)(src + tile + k * 32));
+    for (int tile = 0; tile < WIDTH; tile += 512) {
+        v32u16 v[16];
+        for (int k = 0; k < 16; k++) v[k] = (v32u16)_mm512_load_si512((const void *)(src + tile + k * 32));
         for (int r = 0; r < o->nadd; r++) {
             const int16_t *row = pw + (size_t)o->add[r] * WIDTH + tile;
-            for (int k = 0; k < 8; k++) v[k] += (v32u16)_mm512_load_si512((const void *)(row + k * 32));
+            for (int k = 0; k < 16; k++) v[k] += (v32u16)_mm512_load_si512((const void *)(row + k * 32));
         }
         for (int r = 0; r < o->nsub; r++) {
             const int16_t *row = pw + (size_t)o->sub[r] * WIDTH + tile;
-            for (int k = 0; k < 8; k++) v[k] -= (v32u16)_mm512_load_si512((const void *)(row + k * 32));
+            for (int k = 0; k < 16; k++) v[k] -= (v32u16)_mm512_load_si512((const void *)(row + k * 32));
         }
-        for (int k = 0; k < 8; k++) _mm512_store_si512((void *)(dst + tile + k * 32), (__m512i)v[k]);
+        for (int k = 0; k < 16; k++) _mm512_store_si512((void *)(dst + tile + k * 32), (__m512i)v[k]);
     }
 }
 
@@ -600,13 +617,8 @@ static void aux_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) {
     const __m512i signs = _mm512_set1_epi16((short)-255);  /* bytes {+1, -1} */
     for (int tile = 0; tile < WIDTH; tile += 512) {
         v32u16 v[16];
-        /* Re-pair adjacent 256-bit halves so unpacklo/hi_epi8 lands in place. */
-        for (int k = 0; k < 8; k++) {
-            __m512i a = _mm512_load_si512((const void *)(src + tile + k * 64));
-            __m512i b = _mm512_load_si512((const void *)(src + tile + k * 64 + 32));
-            v[2 * k]     = (v32u16)_mm512_shuffle_i64x2(a, b, 0x44);
-            v[2 * k + 1] = (v32u16)_mm512_shuffle_i64x2(a, b, 0xEE);
-        }
+        for (int k = 0; k < 16; k++)
+            v[k] = (v32u16)_mm512_load_si512((const void *)(src + tile + k * 32));
         int ia = 0, is = 0;
         for (; ia + 1 < na; ia += 2) {
             const int8_t *r0 = aw + (size_t)o->add[ia] * WIDTH + tile;
@@ -657,11 +669,8 @@ static void aux_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) {
                 v[2 * k + 1] -= (v32u16)_mm512_srai_epi16(_mm512_unpackhi_epi8(w, w), 8);
             }
         }
-        for (int k = 0; k < 8; k++) {
-            __m512i a = (__m512i)v[2 * k], b = (__m512i)v[2 * k + 1];
-            _mm512_store_si512((void *)(dst + tile + k * 64),      _mm512_shuffle_i64x2(a, b, 0x44));
-            _mm512_store_si512((void *)(dst + tile + k * 64 + 32), _mm512_shuffle_i64x2(a, b, 0xEE));
-        }
+        for (int k = 0; k < 16; k++)
+            _mm512_store_si512((void *)(dst + tile + k * 32), (__m512i)v[k]);
     }
 }
 
@@ -703,8 +712,8 @@ static void psqt_cached(Frame *f, int p) {
     int na = 0, ns = 0;
     for (uint64_t diff = square_diff(e->squares, f->squares); diff; diff &= diff - 1) {
         int sq = __builtin_ctzll(diff), before = e->squares[sq], after = f->squares[sq];
-        if (before != EMPTY_SQUARE) sub[ns++] = psqt_index(f->bucket[p], f->view[p], before, sq, p);
-        if (after != EMPTY_SQUARE) add[na++] = psqt_index(f->bucket[p], f->view[p], after, sq, p);
+        if (before != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], before, sq, p); sub[ns++] = id; __builtin_prefetch(pw + (size_t)id * WIDTH, 0, 3); }
+        if (after != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], after, sq, p); add[na++] = id; __builtin_prefetch(pw + (size_t)id * WIDTH, 0, 3); }
     }
     RowOps ops = {add, sub, na, ns};
     psqt_rows(e->acc, e->acc, &ops);
@@ -838,32 +847,42 @@ static int finish_scalar(const int32_t *s, int bucket) {
     return (int)(y * 240.0f);
 }
 
-/* Eight-lane float head; the FMA order matches finish_scalar exactly. */
+/* Eight-lane float head; keeps x and h in registers to avoid store-forwarding stalls. */
 __attribute__((target("avx2,fma")))
 static int finish_avx2(const int32_t *s, int bucket) {
-    _Alignas(64) float x[32], h[32];
-    __m256 z[8], zero = _mm256_setzero_ps(), three = _mm256_set1_ps(3.0f), six = _mm256_set1_ps(6.0f),
-           inv = _mm256_set1_ps(1.0f / 6.0f), scale = _mm256_set1_ps(512.0f / (255.0f * 255.0f * 64.0f));
+    __m256 x[4], z[8];
+    const __m256 zero = _mm256_setzero_ps(), three = _mm256_set1_ps(3.0f), six = _mm256_set1_ps(6.0f),
+                 inv = _mm256_set1_ps(1.0f / 6.0f), scale = _mm256_set1_ps(512.0f / (255.0f * 255.0f * 64.0f));
     for (int j = 0; j < 4; j++) {
         __m256 v = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_load_si256((const void *)(s + j * 8))), scale,
                                    _mm256_load_ps(b1[bucket] + j * 8));
         __m256 g = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(v, three), zero), six);
-        _mm256_store_ps(x + j * 8, _mm256_mul_ps(_mm256_mul_ps(v, g), inv));
+        x[j] = _mm256_mul_ps(_mm256_mul_ps(v, g), inv);
     }
     for (int j = 0; j < 8; j++) z[j] = _mm256_load_ps(b2[bucket] + j * 8);
-    for (int i = 0; i < 32; i++) {
-        __m256 v = _mm256_set1_ps(x[i]);
-        for (int j = 0; j < 8; j++) z[j] = _mm256_fmadd_ps(v, _mm256_load_ps(w2[bucket][i] + j * 8), z[j]);
+    for (int g = 0; g < 4; g++) {
+        __m256 lo = _mm256_permute2f128_ps(x[g], x[g], 0x00);
+        __m256 hi = _mm256_permute2f128_ps(x[g], x[g], 0x11);
+        __m256 b[8];
+        b[0] = _mm256_permute_ps(lo, 0x00); b[1] = _mm256_permute_ps(lo, 0x55);
+        b[2] = _mm256_permute_ps(lo, 0xAA); b[3] = _mm256_permute_ps(lo, 0xFF);
+        b[4] = _mm256_permute_ps(hi, 0x00); b[5] = _mm256_permute_ps(hi, 0x55);
+        b[6] = _mm256_permute_ps(hi, 0xAA); b[7] = _mm256_permute_ps(hi, 0xFF);
+        for (int l = 0; l < 8; l++) {
+            const float *w = w2[bucket][g * 8 + l];
+            for (int j = 0; j < 8; j++) z[j] = _mm256_fmadd_ps(b[l], _mm256_load_ps(w + j * 8), z[j]);
+        }
     }
+    __m256 h[4];
     for (int j = 0; j < 4; j++) {
         __m256 g = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(z[j], three), zero), six);
         __m256 sw = _mm256_mul_ps(_mm256_mul_ps(z[j], g), inv);
-        _mm256_store_ps(h + j * 8, _mm256_add_ps(_mm256_mul_ps(sw, z[j + 4]), _mm256_load_ps(x + j * 8)));
+        h[j] = _mm256_add_ps(_mm256_mul_ps(sw, z[j + 4]), x[j]);
     }
-    __m256 a = _mm256_mul_ps(_mm256_load_ps(h), _mm256_load_ps(w3[bucket]));
-    __m256 c = _mm256_mul_ps(_mm256_load_ps(h + 8), _mm256_load_ps(w3[bucket] + 8));
-    a = _mm256_fmadd_ps(_mm256_load_ps(h + 16), _mm256_load_ps(w3[bucket] + 16), a);
-    c = _mm256_fmadd_ps(_mm256_load_ps(h + 24), _mm256_load_ps(w3[bucket] + 24), c);
+    __m256 a = _mm256_mul_ps(h[0], _mm256_load_ps(w3[bucket]));
+    __m256 c = _mm256_mul_ps(h[1], _mm256_load_ps(w3[bucket] + 8));
+    a = _mm256_fmadd_ps(h[2], _mm256_load_ps(w3[bucket] + 16), a);
+    c = _mm256_fmadd_ps(h[3], _mm256_load_ps(w3[bucket] + 24), c);
     __m256 total = _mm256_add_ps(a, c);
     __m128 t = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
     t = _mm_add_ps(t, _mm_movehl_ps(t, t));
@@ -871,29 +890,40 @@ static int finish_avx2(const int32_t *s, int bucket) {
     return (int)((_mm_cvtss_f32(t) + b3[bucket]) * 240.0f);
 }
 
-/* 16-lane float head; the FMA and reduction order match finish_scalar exactly. */
+/* 16-lane float head; keeps x in ZMM registers and matches finish_scalar exactly. */
 __attribute__((target("avx512f,avx512bw,avx2,fma")))
 static int finish_avx512(const int32_t *s, int bucket) {
-    __m512 zero = _mm512_setzero_ps(), three = _mm512_set1_ps(3.0f), six = _mm512_set1_ps(6.0f),
-           inv = _mm512_set1_ps(1.0f / 6.0f), scale = _mm512_set1_ps(512.0f / (255.0f * 255.0f * 64.0f));
+    const __m512 zero = _mm512_setzero_ps(), three = _mm512_set1_ps(3.0f), six = _mm512_set1_ps(6.0f),
+                 inv = _mm512_set1_ps(1.0f / 6.0f), scale = _mm512_set1_ps(512.0f / (255.0f * 255.0f * 64.0f));
     __m512 x0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(s)), scale, _mm512_load_ps(b1[bucket]));
     __m512 x1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(s + 16)), scale, _mm512_load_ps(b1[bucket] + 16));
     x0 = _mm512_mul_ps(_mm512_mul_ps(x0, _mm512_min_ps(_mm512_max_ps(_mm512_add_ps(x0, three), zero), six)), inv);
     x1 = _mm512_mul_ps(_mm512_mul_ps(x1, _mm512_min_ps(_mm512_max_ps(_mm512_add_ps(x1, three), zero), six)), inv);
-    _Alignas(64) float xf[32];
-    _mm512_store_ps(xf, x0);
-    _mm512_store_ps(xf + 16, x1);
     __m512 z0 = _mm512_load_ps(b2[bucket]);
     __m512 z1 = _mm512_load_ps(b2[bucket] + 16);
     __m512 z2 = _mm512_load_ps(b2[bucket] + 32);
     __m512 z3 = _mm512_load_ps(b2[bucket] + 48);
-    for (int i = 0; i < 32; i++) {
-        __m512 v = _mm512_set1_ps(xf[i]);
-        const float *w = w2[bucket][i];
-        z0 = _mm512_fmadd_ps(v, _mm512_load_ps(w), z0);
-        z1 = _mm512_fmadd_ps(v, _mm512_load_ps(w + 16), z1);
-        z2 = _mm512_fmadd_ps(v, _mm512_load_ps(w + 32), z2);
-        z3 = _mm512_fmadd_ps(v, _mm512_load_ps(w + 48), z3);
+    __m512 xs[2] = {x0, x1};
+    for (int half = 0; half < 2; half++) {
+        __m512 xv = xs[half];
+        for (int q = 0; q < 4; q++) {
+            __m512 qv = q == 0 ? _mm512_shuffle_f32x4(xv, xv, 0x00)
+                      : q == 1 ? _mm512_shuffle_f32x4(xv, xv, 0x55)
+                      : q == 2 ? _mm512_shuffle_f32x4(xv, xv, 0xAA)
+                               : _mm512_shuffle_f32x4(xv, xv, 0xFF);
+            __m512 b[4];
+            b[0] = _mm512_permute_ps(qv, 0x00);
+            b[1] = _mm512_permute_ps(qv, 0x55);
+            b[2] = _mm512_permute_ps(qv, 0xAA);
+            b[3] = _mm512_permute_ps(qv, 0xFF);
+            for (int l = 0; l < 4; l++) {
+                const float *w = w2[bucket][half * 16 + q * 4 + l];
+                z0 = _mm512_fmadd_ps(b[l], _mm512_load_ps(w), z0);
+                z1 = _mm512_fmadd_ps(b[l], _mm512_load_ps(w + 16), z1);
+                z2 = _mm512_fmadd_ps(b[l], _mm512_load_ps(w + 32), z2);
+                z3 = _mm512_fmadd_ps(b[l], _mm512_load_ps(w + 48), z3);
+            }
+        }
     }
     __m512 sw0 = _mm512_mul_ps(_mm512_mul_ps(z0, _mm512_min_ps(_mm512_max_ps(_mm512_add_ps(z0, three), zero), six)), inv);
     __m512 sw1 = _mm512_mul_ps(_mm512_mul_ps(z1, _mm512_min_ps(_mm512_max_ps(_mm512_add_ps(z1, three), zero), six)), inv);
@@ -915,7 +945,7 @@ static void activate_scalar(const Frame *f, const Board *b, uint8_t *x) {
         int side = b->side ^ p;
         const int16_t *ps = f->psqt[side], *th = f->thr[side];
         for (int i = 0; i < HALF; i++) {
-            int k = pack_idx(i);
+            int k = active_unpack_idx(i);
             int l = wrap(ps[k] + th[k]), r = wrap(ps[k + HALF] + th[k + HALF]);
             x[p * HALF + i] = (uint8_t)((clip(l) * clip(r)) >> 9);
         }
@@ -934,18 +964,18 @@ static int forward_scalar(const Frame *f, const Board *b) {
 
 /* Indices of the 4-byte input groups with any nonzero byte, ascending. */
 __attribute__((target("avx2")))
-static inline int nonzero_groups(const uint8_t *x, uint16_t *idx) {
+static inline int nonzero_groups(const uint8_t *x, uint8_t *idx) {
     const __m256i zero = _mm256_setzero_si256();
-    const __m128i eight = _mm_set1_epi16(8);
+    const __m128i eight = _mm_set1_epi8(8);
     __m128i base = _mm_setzero_si128();
     int n = 0;
     for (int c = 0; c < 32; c++) {
         unsigned z = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_load_si256((const void *)(x + c * 32)), zero)));
         unsigned nz = ~z & 0xffu;
-        __m128i offsets = _mm_load_si128((const void *)group_indices[nz]);
-        _mm_storeu_si128((void *)(idx + n), _mm_add_epi16(offsets, base));
+        __m128i offsets = _mm_loadl_epi64((const void *)group_indices[nz]);
+        _mm_storel_epi64((void *)(idx + n), _mm_add_epi8(offsets, base));
         n += __builtin_popcount(nz);
-        base = _mm_add_epi16(base, eight);
+        base = _mm_add_epi8(base, eight);
     }
     return n;
 }
@@ -954,9 +984,9 @@ static inline int nonzero_groups(const uint8_t *x, uint16_t *idx) {
  * Outputs lie in [0, 127], so bit 31 of each dword is always 0 and cmpgt_epi32
  * detects nonzero 4-byte groups directly in registers. idx needs +8 padding. */
 __attribute__((target("avx2")))
-static inline int activate_nnz_avx2(const Frame *f, const Board *b, uint8_t *x, uint16_t *idx) {
+static inline int activate_nnz_avx2(const Frame *f, const Board *b, uint8_t *x, uint8_t *idx) {
     const __m256i zero = _mm256_setzero_si256(), cap = _mm256_set1_epi16(255);
-    const __m128i eight = _mm_set1_epi16(8);
+    const __m128i eight = _mm_set1_epi8(8);
     __m128i base = _mm_setzero_si128();
     int n = 0;
     for (int p = 0; p < 2; p++) {
@@ -974,21 +1004,21 @@ static inline int activate_nnz_avx2(const Frame *f, const Board *b, uint8_t *x, 
             __m256i packed = _mm256_packus_epi16(_mm256_mulhi_epi16(l0, r0), _mm256_mulhi_epi16(l1, r1));
             _mm256_store_si256((void *)(x + p * HALF + i), packed);
             unsigned nz = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(packed, zero)));
-            __m128i offsets = _mm_load_si128((const void *)group_indices[nz]);
-            _mm_storeu_si128((void *)(idx + n), _mm_add_epi16(offsets, base));
+            __m128i offsets = _mm_loadl_epi64((const void *)group_indices[nz]);
+            _mm_storel_epi64((void *)(idx + n), _mm_add_epi8(offsets, base));
             n += __builtin_popcount(nz);
-            base = _mm_add_epi16(base, eight);
+            base = _mm_add_epi8(base, eight);
         }
     }
     return n;
 }
 
-/* 512-bit fused activation + NNZ matching w1_vnni 8-byte lane order (zero permutes).
+/* 512-bit fused activation + NNZ in pure natural order (zero permutes).
  * idx needs +16 padding. */
 __attribute__((target("avx512f,avx512bw")))
-static inline int activate_nnz_avx512(const Frame *f, const Board *b, uint8_t *x, uint16_t *idx) {
+static inline int activate_nnz_avx512(const Frame *f, const Board *b, uint8_t *x, uint8_t *idx) {
     const __m512i zero = _mm512_setzero_si512(), cap = _mm512_set1_epi16(255);
-    const __m128i eight = _mm_set1_epi16(8);
+    const __m128i eight = _mm_set1_epi8(8);
     __m128i base = _mm_setzero_si128();
     int n = 0;
     for (int p = 0; p < 2; p++) {
@@ -1007,14 +1037,14 @@ static inline int activate_nnz_avx512(const Frame *f, const Board *b, uint8_t *x
             _mm512_store_si512((void *)(x + p * HALF + i), packed);
             unsigned nz = (unsigned)_mm512_cmpgt_epi32_mask(packed, zero);
             unsigned lo = nz & 0xffu, hi = nz >> 8;
-            __m128i o0 = _mm_load_si128((const void *)group_indices[lo]);
-            _mm_storeu_si128((void *)(idx + n), _mm_add_epi16(o0, base));
+            __m128i o0 = _mm_loadl_epi64((const void *)group_indices[lo]);
+            _mm_storel_epi64((void *)(idx + n), _mm_add_epi8(o0, base));
             n += __builtin_popcount(lo);
-            base = _mm_add_epi16(base, eight);
-            __m128i o1 = _mm_load_si128((const void *)group_indices[hi]);
-            _mm_storeu_si128((void *)(idx + n), _mm_add_epi16(o1, base));
+            base = _mm_add_epi8(base, eight);
+            __m128i o1 = _mm_loadl_epi64((const void *)group_indices[hi]);
+            _mm_storel_epi64((void *)(idx + n), _mm_add_epi8(o1, base));
             n += __builtin_popcount(hi);
-            base = _mm_add_epi16(base, eight);
+            base = _mm_add_epi8(base, eight);
         }
     }
     return n;
@@ -1023,14 +1053,19 @@ static inline int activate_nnz_avx512(const Frame *f, const Board *b, uint8_t *x
 __attribute__((target("avx2,fma")))
 static int forward_avx2(const Frame *f, const Board *b) {
     _Alignas(32) uint8_t x[WIDTH];
-    uint16_t idx[256 + 8];
+    uint8_t idx[256 + 16];
     int ng = activate_nnz_avx2(f, b, x, idx);
     int bucket = output_bucket(b);
     const int8_t *wp = w1[bucket];
     __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
     __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
+    __m256i t0 = _mm256_setzero_si256(), t1 = _mm256_setzero_si256();
+    __m256i t2 = _mm256_setzero_si256(), t3 = _mm256_setzero_si256();
     const __m256i one = _mm256_set1_epi16(1);
     int gi = 0;
+#if defined(__GNUC__) && !defined(__clang__)
+    __asm__("" : "+r"(wp));
+#endif
     if (w1_pair_safe[bucket]) {
         /* When |w1| <= 64 and x <= 127, two maddubs_epi16 results sum within
          * int16_t (+/-32512), halving pmaddwd instructions exactly. */
@@ -1048,25 +1083,29 @@ static int forward_avx2(const Frame *f, const Board *b) {
                                    _mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_))));
             p23 = _mm256_add_epi16(_mm256_maddubs_epi16(in2, _mm256_load_si256((const void *)(w2))),
                                    _mm256_maddubs_epi16(in3, _mm256_load_si256((const void *)(w3_))));
-            s0 = _mm256_add_epi32(s0, _mm256_add_epi32(_mm256_madd_epi16(p01, one), _mm256_madd_epi16(p23, one)));
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(p01, one));
+            t0 = _mm256_add_epi32(t0, _mm256_madd_epi16(p23, one));
 
             p01 = _mm256_add_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256((const void *)(w0 + 32))),
                                    _mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_ + 32))));
             p23 = _mm256_add_epi16(_mm256_maddubs_epi16(in2, _mm256_load_si256((const void *)(w2 + 32))),
                                    _mm256_maddubs_epi16(in3, _mm256_load_si256((const void *)(w3_ + 32))));
-            s1 = _mm256_add_epi32(s1, _mm256_add_epi32(_mm256_madd_epi16(p01, one), _mm256_madd_epi16(p23, one)));
+            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(p01, one));
+            t1 = _mm256_add_epi32(t1, _mm256_madd_epi16(p23, one));
 
             p01 = _mm256_add_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256((const void *)(w0 + 64))),
                                    _mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_ + 64))));
             p23 = _mm256_add_epi16(_mm256_maddubs_epi16(in2, _mm256_load_si256((const void *)(w2 + 64))),
                                    _mm256_maddubs_epi16(in3, _mm256_load_si256((const void *)(w3_ + 64))));
-            s2 = _mm256_add_epi32(s2, _mm256_add_epi32(_mm256_madd_epi16(p01, one), _mm256_madd_epi16(p23, one)));
+            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(p01, one));
+            t2 = _mm256_add_epi32(t2, _mm256_madd_epi16(p23, one));
 
             p01 = _mm256_add_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256((const void *)(w0 + 96))),
                                    _mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_ + 96))));
             p23 = _mm256_add_epi16(_mm256_maddubs_epi16(in2, _mm256_load_si256((const void *)(w2 + 96))),
                                    _mm256_maddubs_epi16(in3, _mm256_load_si256((const void *)(w3_ + 96))));
-            s3 = _mm256_add_epi32(s3, _mm256_add_epi32(_mm256_madd_epi16(p01, one), _mm256_madd_epi16(p23, one)));
+            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(p01, one));
+            t3 = _mm256_add_epi32(t3, _mm256_madd_epi16(p23, one));
         }
         for (; gi + 1 < ng; gi += 2) {
             int g0 = idx[gi], g1 = idx[gi + 1];
@@ -1090,14 +1129,14 @@ static int forward_avx2(const Frame *f, const Board *b) {
             memcpy(&b0, x + g0 * 4, 4); memcpy(&bb1, x + g1 * 4, 4);
             __m256i in0 = _mm256_set1_epi32((int)b0), in1 = _mm256_set1_epi32((int)bb1);
             const int8_t *w0 = wp + g0 * 128, *w1_ = wp + g1 * 128;
-            s0 = _mm256_add_epi32(s0, _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256((const void *)(w0))), one),
-                                                       _mm256_madd_epi16(_mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_))), one)));
-            s1 = _mm256_add_epi32(s1, _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256((const void *)(w0 + 32))), one),
-                                                       _mm256_madd_epi16(_mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_ + 32))), one)));
-            s2 = _mm256_add_epi32(s2, _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256((const void *)(w0 + 64))), one),
-                                                       _mm256_madd_epi16(_mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_ + 64))), one)));
-            s3 = _mm256_add_epi32(s3, _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256((const void *)(w0 + 96))), one),
-                                                       _mm256_madd_epi16(_mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_ + 96))), one)));
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256((const void *)(w0))), one));
+            t0 = _mm256_add_epi32(t0, _mm256_madd_epi16(_mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_))), one));
+            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256((const void *)(w0 + 32))), one));
+            t1 = _mm256_add_epi32(t1, _mm256_madd_epi16(_mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_ + 32))), one));
+            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256((const void *)(w0 + 64))), one));
+            t2 = _mm256_add_epi32(t2, _mm256_madd_epi16(_mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_ + 64))), one));
+            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256((const void *)(w0 + 96))), one));
+            t3 = _mm256_add_epi32(t3, _mm256_madd_epi16(_mm256_maddubs_epi16(in1, _mm256_load_si256((const void *)(w1_ + 96))), one));
         }
     }
     for (; gi < ng; gi++) {
@@ -1112,18 +1151,93 @@ static int forward_avx2(const Frame *f, const Board *b) {
         s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(_mm256_maddubs_epi16(in, _mm256_load_si256((const void *)(w + 96))), one));
     }
     _Alignas(64) int32_t sums[32];
-    _mm256_store_si256((void *)(sums), s0);
-    _mm256_store_si256((void *)(sums + 8), s1);
-    _mm256_store_si256((void *)(sums + 16), s2);
-    _mm256_store_si256((void *)(sums + 24), s3);
+    _mm256_store_si256((void *)(sums), _mm256_add_epi32(s0, t0));
+    _mm256_store_si256((void *)(sums + 8), _mm256_add_epi32(s1, t1));
+    _mm256_store_si256((void *)(sums + 16), _mm256_add_epi32(s2, t2));
+    _mm256_store_si256((void *)(sums + 24), _mm256_add_epi32(s3, t3));
     return finish_avx2(sums, bucket);
+}
+
+/* 512-bit non-VNNI L1 kernel for AVX-512F/BW CPUs. */
+__attribute__((target("avx512f,avx512bw,avx2,fma")))
+static int forward_avx512(const Frame *f, const Board *b) {
+    _Alignas(64) uint8_t x[WIDTH];
+    uint8_t idx[256 + 16];
+    int ng = activate_nnz_avx512(f, b, x, idx);
+    int bucket = output_bucket(b);
+    const int8_t *wp = w1[bucket];
+    __m512i lo0 = _mm512_setzero_si512(), hi0 = _mm512_setzero_si512();
+    __m512i lo1 = _mm512_setzero_si512(), hi1 = _mm512_setzero_si512();
+    const __m512i one = _mm512_set1_epi16(1);
+    int gi = 0;
+    if (w1_pair_safe[bucket]) {
+        for (; gi + 3 < ng; gi += 4) {
+            int g0 = idx[gi], g1 = idx[gi + 1], g2 = idx[gi + 2], g3 = idx[gi + 3];
+            uint32_t b0, b1_, b2, b3_;
+            memcpy(&b0, x + g0 * 4, 4); memcpy(&b1_, x + g1 * 4, 4);
+            memcpy(&b2, x + g2 * 4, 4); memcpy(&b3_, x + g3 * 4, 4);
+            __m512i in0 = _mm512_set1_epi32((int)b0), in1 = _mm512_set1_epi32((int)b1_);
+            __m512i in2 = _mm512_set1_epi32((int)b2), in3 = _mm512_set1_epi32((int)b3_);
+            const int8_t *w0 = wp + g0 * 128, *w1_ = wp + g1 * 128;
+            const int8_t *w2 = wp + g2 * 128, *w3_ = wp + g3 * 128;
+            __m512i p01 = _mm512_add_epi16(_mm512_maddubs_epi16(in0, _mm512_load_si512((const void *)w0)),
+                                           _mm512_maddubs_epi16(in1, _mm512_load_si512((const void *)w1_)));
+            __m512i p23 = _mm512_add_epi16(_mm512_maddubs_epi16(in2, _mm512_load_si512((const void *)w2)),
+                                           _mm512_maddubs_epi16(in3, _mm512_load_si512((const void *)w3_)));
+            lo0 = _mm512_add_epi32(lo0, _mm512_madd_epi16(p01, one));
+            lo1 = _mm512_add_epi32(lo1, _mm512_madd_epi16(p23, one));
+
+            p01 = _mm512_add_epi16(_mm512_maddubs_epi16(in0, _mm512_load_si512((const void *)(w0 + 64))),
+                                   _mm512_maddubs_epi16(in1, _mm512_load_si512((const void *)(w1_ + 64))));
+            p23 = _mm512_add_epi16(_mm512_maddubs_epi16(in2, _mm512_load_si512((const void *)(w2 + 64))),
+                                   _mm512_maddubs_epi16(in3, _mm512_load_si512((const void *)(w3_ + 64))));
+            hi0 = _mm512_add_epi32(hi0, _mm512_madd_epi16(p01, one));
+            hi1 = _mm512_add_epi32(hi1, _mm512_madd_epi16(p23, one));
+        }
+        for (; gi + 1 < ng; gi += 2) {
+            int g0 = idx[gi], g1 = idx[gi + 1];
+            uint32_t b0, b1_;
+            memcpy(&b0, x + g0 * 4, 4); memcpy(&b1_, x + g1 * 4, 4);
+            __m512i in0 = _mm512_set1_epi32((int)b0), in1 = _mm512_set1_epi32((int)b1_);
+            const int8_t *w0 = wp + g0 * 128, *w1_ = wp + g1 * 128;
+            lo0 = _mm512_add_epi32(lo0, _mm512_madd_epi16(_mm512_add_epi16(_mm512_maddubs_epi16(in0, _mm512_load_si512((const void *)w0)),
+                                                                            _mm512_maddubs_epi16(in1, _mm512_load_si512((const void *)w1_))), one));
+            hi0 = _mm512_add_epi32(hi0, _mm512_madd_epi16(_mm512_add_epi16(_mm512_maddubs_epi16(in0, _mm512_load_si512((const void *)(w0 + 64))),
+                                                                            _mm512_maddubs_epi16(in1, _mm512_load_si512((const void *)(w1_ + 64)))), one));
+        }
+    } else {
+        for (; gi + 1 < ng; gi += 2) {
+            int g0 = idx[gi], g1 = idx[gi + 1];
+            uint32_t b0, b1_;
+            memcpy(&b0, x + g0 * 4, 4); memcpy(&b1_, x + g1 * 4, 4);
+            __m512i in0 = _mm512_set1_epi32((int)b0), in1 = _mm512_set1_epi32((int)b1_);
+            const int8_t *w0 = wp + g0 * 128, *w1_ = wp + g1 * 128;
+            lo0 = _mm512_add_epi32(lo0, _mm512_madd_epi16(_mm512_maddubs_epi16(in0, _mm512_load_si512((const void *)w0)), one));
+            hi0 = _mm512_add_epi32(hi0, _mm512_madd_epi16(_mm512_maddubs_epi16(in0, _mm512_load_si512((const void *)(w0 + 64))), one));
+            lo1 = _mm512_add_epi32(lo1, _mm512_madd_epi16(_mm512_maddubs_epi16(in1, _mm512_load_si512((const void *)w1_)), one));
+            hi1 = _mm512_add_epi32(hi1, _mm512_madd_epi16(_mm512_maddubs_epi16(in1, _mm512_load_si512((const void *)(w1_ + 64))), one));
+        }
+    }
+    for (; gi < ng; gi++) {
+        int g = idx[gi];
+        uint32_t bits;
+        memcpy(&bits, x + g * 4, 4);
+        __m512i in = _mm512_set1_epi32((int)bits);
+        const int8_t *w = wp + g * 128;
+        lo0 = _mm512_add_epi32(lo0, _mm512_madd_epi16(_mm512_maddubs_epi16(in, _mm512_load_si512((const void *)w)), one));
+        hi0 = _mm512_add_epi32(hi0, _mm512_madd_epi16(_mm512_maddubs_epi16(in, _mm512_load_si512((const void *)(w + 64))), one));
+    }
+    _Alignas(64) int32_t sums[32];
+    _mm512_store_si512(sums, _mm512_add_epi32(lo0, lo1));
+    _mm512_store_si512(sums + 16, _mm512_add_epi32(hi0, hi1));
+    return finish_avx512(sums, bucket);
 }
 
 /* 256-bit dot products also serve CPUs without 512-bit vector support. */
 __attribute__((target("avx2,avxvnni,fma")))
 static int forward_avxvnni(const Frame *f, const Board *b) {
     _Alignas(32) uint8_t x[WIDTH];
-    uint16_t idx[256 + 8];
+    uint8_t idx[256 + 16];
     int ng = activate_nnz_avx2(f, b, x, idx);
     int bucket = output_bucket(b);
     const int8_t *wp = w1[bucket];
@@ -1132,6 +1246,32 @@ static int forward_avxvnni(const Frame *f, const Board *b) {
     __m256i t0 = _mm256_setzero_si256(), t1 = _mm256_setzero_si256();
     __m256i t2 = _mm256_setzero_si256(), t3 = _mm256_setzero_si256();
     int gi = 0;
+    for (; gi + 3 < ng; gi += 4) {
+        int g0 = idx[gi], g1 = idx[gi + 1], g2 = idx[gi + 2], g3 = idx[gi + 3];
+        uint32_t b0, b1_, b2, b3_;
+        memcpy(&b0, x + g0 * 4, 4); memcpy(&b1_, x + g1 * 4, 4);
+        memcpy(&b2, x + g2 * 4, 4); memcpy(&b3_, x + g3 * 4, 4);
+        __m256i in0 = _mm256_set1_epi32((int)b0), in1 = _mm256_set1_epi32((int)b1_);
+        __m256i in2 = _mm256_set1_epi32((int)b2), in3 = _mm256_set1_epi32((int)b3_);
+        const int8_t *w0 = wp + g0 * 128, *w1_ = wp + g1 * 128;
+        const int8_t *w2 = wp + g2 * 128, *w3_ = wp + g3 * 128;
+        s0 = _mm256_dpbusd_avx_epi32(s0, in0, _mm256_load_si256((const void *)(w0)));
+        s1 = _mm256_dpbusd_avx_epi32(s1, in0, _mm256_load_si256((const void *)(w0 + 32)));
+        s2 = _mm256_dpbusd_avx_epi32(s2, in0, _mm256_load_si256((const void *)(w0 + 64)));
+        s3 = _mm256_dpbusd_avx_epi32(s3, in0, _mm256_load_si256((const void *)(w0 + 96)));
+        t0 = _mm256_dpbusd_avx_epi32(t0, in1, _mm256_load_si256((const void *)(w1_)));
+        t1 = _mm256_dpbusd_avx_epi32(t1, in1, _mm256_load_si256((const void *)(w1_ + 32)));
+        t2 = _mm256_dpbusd_avx_epi32(t2, in1, _mm256_load_si256((const void *)(w1_ + 64)));
+        t3 = _mm256_dpbusd_avx_epi32(t3, in1, _mm256_load_si256((const void *)(w1_ + 96)));
+        s0 = _mm256_dpbusd_avx_epi32(s0, in2, _mm256_load_si256((const void *)(w2)));
+        s1 = _mm256_dpbusd_avx_epi32(s1, in2, _mm256_load_si256((const void *)(w2 + 32)));
+        s2 = _mm256_dpbusd_avx_epi32(s2, in2, _mm256_load_si256((const void *)(w2 + 64)));
+        s3 = _mm256_dpbusd_avx_epi32(s3, in2, _mm256_load_si256((const void *)(w2 + 96)));
+        t0 = _mm256_dpbusd_avx_epi32(t0, in3, _mm256_load_si256((const void *)(w3_)));
+        t1 = _mm256_dpbusd_avx_epi32(t1, in3, _mm256_load_si256((const void *)(w3_ + 32)));
+        t2 = _mm256_dpbusd_avx_epi32(t2, in3, _mm256_load_si256((const void *)(w3_ + 64)));
+        t3 = _mm256_dpbusd_avx_epi32(t3, in3, _mm256_load_si256((const void *)(w3_ + 96)));
+    }
     for (; gi + 1 < ng; gi += 2) {
         int g0 = idx[gi], g1 = idx[gi + 1];
         uint32_t b0, b1_;
@@ -1169,12 +1309,14 @@ static int forward_avxvnni(const Frame *f, const Board *b) {
 __attribute__((target("avx512f,avx512bw,avx512vnni,avx2,fma")))
 static int forward_vnni(const Frame *f, const Board *b) {
     _Alignas(64) uint8_t x[WIDTH];
-    uint16_t idx[256 + 16];
+    uint8_t idx[256 + 16];
     int ng = activate_nnz_avx512(f, b, x, idx);
     int bucket = output_bucket(b);
-    const int8_t *wp = w1_vnni[bucket];
+    const int8_t *wp = w1[bucket];
     __m512i lo0 = _mm512_setzero_si512(), hi0 = _mm512_setzero_si512();
     __m512i lo1 = _mm512_setzero_si512(), hi1 = _mm512_setzero_si512();
+    __m512i lo2 = _mm512_setzero_si512(), hi2 = _mm512_setzero_si512();
+    __m512i lo3 = _mm512_setzero_si512(), hi3 = _mm512_setzero_si512();
     int gi = 0;
     for (; gi + 3 < ng; gi += 4) {
         int g0 = idx[gi], g1 = idx[gi + 1], g2 = idx[gi + 2], g3 = idx[gi + 3];
@@ -1187,10 +1329,10 @@ static int forward_vnni(const Frame *f, const Board *b) {
         hi0 = _mm512_dpbusd_epi32(hi0, in0, _mm512_load_si512((const void *)(wp + g0 * 128 + 64)));
         lo1 = _mm512_dpbusd_epi32(lo1, in1, _mm512_load_si512((const void *)(wp + g1 * 128)));
         hi1 = _mm512_dpbusd_epi32(hi1, in1, _mm512_load_si512((const void *)(wp + g1 * 128 + 64)));
-        lo0 = _mm512_dpbusd_epi32(lo0, in2, _mm512_load_si512((const void *)(wp + g2 * 128)));
-        hi0 = _mm512_dpbusd_epi32(hi0, in2, _mm512_load_si512((const void *)(wp + g2 * 128 + 64)));
-        lo1 = _mm512_dpbusd_epi32(lo1, in3, _mm512_load_si512((const void *)(wp + g3 * 128)));
-        hi1 = _mm512_dpbusd_epi32(hi1, in3, _mm512_load_si512((const void *)(wp + g3 * 128 + 64)));
+        lo2 = _mm512_dpbusd_epi32(lo2, in2, _mm512_load_si512((const void *)(wp + g2 * 128)));
+        hi2 = _mm512_dpbusd_epi32(hi2, in2, _mm512_load_si512((const void *)(wp + g2 * 128 + 64)));
+        lo3 = _mm512_dpbusd_epi32(lo3, in3, _mm512_load_si512((const void *)(wp + g3 * 128)));
+        hi3 = _mm512_dpbusd_epi32(hi3, in3, _mm512_load_si512((const void *)(wp + g3 * 128 + 64)));
     }
     for (; gi + 1 < ng; gi += 2) {
         int g0 = idx[gi], g1 = idx[gi + 1];
@@ -1211,8 +1353,10 @@ static int forward_vnni(const Frame *f, const Board *b) {
         hi0 = _mm512_dpbusd_epi32(hi0, in, _mm512_load_si512((const void *)(wp + g * 128 + 64)));
     }
     _Alignas(64) int32_t sums[32];
-    _mm512_store_si512(sums, _mm512_add_epi32(lo0, lo1));
-    _mm512_store_si512(sums + 16, _mm512_add_epi32(hi0, hi1));
+    lo0 = _mm512_add_epi32(_mm512_add_epi32(lo0, lo1), _mm512_add_epi32(lo2, lo3));
+    hi0 = _mm512_add_epi32(_mm512_add_epi32(hi0, hi1), _mm512_add_epi32(hi2, hi3));
+    _mm512_store_si512(sums, lo0);
+    _mm512_store_si512(sums + 16, hi0);
     return finish_avx512(sums, bucket);
 }
 
@@ -1247,6 +1391,9 @@ bool net_load(const unsigned char *bytes, size_t count) {
         ((volatile unsigned char *)fresh)[off] = 0;
     (void)madvise(fresh, size, MADV_COLLAPSE);
 #endif
+    bool use_avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    net_avx512_pack = use_avx512;
     /* Feature columns are stored in neuron_order: column j holds neuron order[j]. */
     bool permute = valid_order();
     uint16_t col[WIDTH];
@@ -1262,7 +1409,7 @@ bool net_load(const unsigned char *bytes, size_t count) {
     for (size_t r = 0; r < PSQT + 1; r++) {   /* piece-square rows and the bias row */
         int16_t src[WIDTH], dst[WIDTH];
         memcpy(src, bytes + AUX_BYTES + r * WIDTH * 2, sizeof src);
-        for (int j = 0; j < WIDTH; j++) dst[j] = src[col[pack_idx(j)]];
+        for (int j = 0; j < WIDTH; j++) dst[j] = src[col[active_pack_idx(j)]];
         memcpy(fresh + AUX_BYTES + r * WIDTH * 2, dst, sizeof dst);
     }
 #ifdef __linux__
@@ -1277,11 +1424,6 @@ bool net_load(const unsigned char *bytes, size_t count) {
                 w1[bucket][i / 4 * 128 + j * 4 + i % 4] = v;
             }
         w1_pair_safe[bucket] = pair_safe;
-        static const uint8_t vnni_bmap[8] = {0, 4, 2, 6, 1, 5, 3, 7};
-        for (int g = 0; g < 256; g++) {
-            int g_log = (g & ~15) | (vnni_bmap[(g & 15) >> 1] << 1) | (g & 1);
-            memcpy(w1_vnni[bucket] + g * 128, w1[bucket] + g_log * 128, 128);
-        }
         memcpy(b1[bucket], bytes + L1B_OFFSET + bucket * 32 * 4, 32 * 4);
         for (int i = 0; i < 32; i++) memcpy(w2[bucket][i], bytes + L2_OFFSET + (i * 8 + bucket) * 64 * 4, 64 * 4);
         memcpy(b2[bucket], bytes + L2B_OFFSET + bucket * 64 * 4, 64 * 4);
@@ -1312,9 +1454,10 @@ bool net_load(const unsigned char *bytes, size_t count) {
             net_tier = "avx-vnni";
         }
     }
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) {
+    if (use_avx512) {
         psqt_rows = psqt_rows_avx512;
         aux_rows = aux_rows_avx512;
+        forward = forward_avx512;
         net_tier = "avx512";
         if (__builtin_cpu_supports("avx512vnni")) { forward = forward_vnni; net_tier = "avx512-vnni"; }
     }
