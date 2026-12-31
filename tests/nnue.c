@@ -75,8 +75,7 @@ static void verify(Board *b) {
     Frame scratch, exact;
     Frame *f = sync_frame(b, &scratch, false);
     build_frame(&exact, b, NULL, false);
-    assert(!memcmp(f->psqt, exact.psqt, sizeof f->psqt));
-    assert(!memcmp(f->thr, exact.thr, sizeof f->thr));
+    assert(!memcmp(f->acc, exact.acc, sizeof f->acc));
     int score = forward_scalar(&exact, b);
     assert(net_eval(b, false) == score);
     assert(net_eval(b, false) == score);  /* Repeated reads use the cached head. */

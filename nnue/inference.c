@@ -8,12 +8,11 @@
  *   L2 f32 [32][8][64],    L2 bias f32 [8][64]
  *   L3 f32 [32][8],        L3 bias f32 [8]
  *
- * Each perspective keeps two accumulators: a king-bucketed piece-square
- * part (which also carries the biases) and an un-bucketed threat part
- * (attacker->victim edges and same/adjacent-file pawn pairs). The threat
- * part only depends on the king's half of the board, so a king move into a
- * new bucket refreshes the piece-square part alone, from a per-bucket cache
- * of the last accumulator seen in that bucket.
+ * Each perspective keeps a single merged int16 accumulator holding both the
+ * king-bucketed piece-square part (with biases) and the un-bucketed threat
+ * part (attacker->victim edges and same/adjacent-file pawn pairs, stored in
+ * 4-row perspective/mirror orbits). A king move into a new bucket with the
+ * same mirror applies the difference between per-bucket piece-square caches.
  *
  * Accumulators are evaluated lazily: a frame per ply is built on demand by
  * diffing against the nearest computed ancestor. Feature-transformer
@@ -66,7 +65,6 @@ static _Alignas(64) int8_t w1[8][32768];
 static bool w1_pair_safe[8];
 static bool net_avx512_pack;
 static _Alignas(64) float b1[8][32], w2[8][32][64], b2[8][64], w3[8][32], b3[8];
-static _Alignas(64) const int16_t zero_acc[WIDTH];
 static _Alignas(64) uint8_t zero_aux_row[WIDTH];
 static _Alignas(16) uint8_t group_indices[256][8];
 static uint64_t network_generation;
@@ -75,8 +73,7 @@ const char *net_tier = "scalar";
 #include "neuron_order.h"
 
 typedef struct {
-    _Alignas(64) int16_t psqt[2][WIDTH];
-    _Alignas(64) int16_t thr[2][WIDTH];
+    _Alignas(64) int16_t acc[2][WIDTH];
     Bitboard occ, men, pawns;
     Bitboard wpawns, bpawns, knights, diag, orth;
     uint8_t squares[64], view[2], bucket[2];
@@ -887,6 +884,32 @@ static inline uint64_t square_diff(const uint8_t *x, const uint8_t *y) {
 #endif
 }
 
+static void acc_diff_merge_scalar(int16_t *dst, const int16_t *base, const int16_t *add_p, const int16_t *sub_p) {
+    for (int j = 0; j < WIDTH; j++) dst[j] = wrap(base[j] + add_p[j] - sub_p[j]);
+}
+
+__attribute__((target("avx2")))
+static void acc_diff_merge_avx2(int16_t *dst, const int16_t *base, const int16_t *add_p, const int16_t *sub_p) {
+    for (int j = 0; j < WIDTH; j += 16) {
+        __m256i v = _mm256_add_epi16(_mm256_load_si256((const void *)(base + j)),
+                                     _mm256_load_si256((const void *)(add_p + j)));
+        v = _mm256_sub_epi16(v, _mm256_load_si256((const void *)(sub_p + j)));
+        _mm256_store_si256((void *)(dst + j), v);
+    }
+}
+
+__attribute__((target("avx512f,avx512bw")))
+static void acc_diff_merge_avx512(int16_t *dst, const int16_t *base, const int16_t *add_p, const int16_t *sub_p) {
+    for (int j = 0; j < WIDTH; j += 32) {
+        __m512i v = _mm512_add_epi16(_mm512_load_si512((const void *)(base + j)),
+                                     _mm512_load_si512((const void *)(add_p + j)));
+        v = _mm512_sub_epi16(v, _mm512_load_si512((const void *)(sub_p + j)));
+        _mm512_store_si512((void *)(dst + j), v);
+    }
+}
+
+static void (*acc_diff_merge)(int16_t *, const int16_t *, const int16_t *, const int16_t *) = acc_diff_merge_scalar;
+
 /* Piece-square accumulator from scratch (verification and fresh frames). */
 static void psqt_scratch(Frame *f, int p) {
     uint32_t add[32];
@@ -894,27 +917,28 @@ static void psqt_scratch(Frame *f, int p) {
     for (int sq = 0; sq < 64; sq++)
         if (f->squares[sq] != EMPTY_SQUARE) add[n++] = psqt_index(f->bucket[p], f->view[p], f->squares[sq], sq, p);
     RowOps ops = {add, NULL, n, 0};
-    psqt_rows(f->psqt[p], bias, &ops);
+    psqt_rows(f->acc[p], bias, &ops);
 }
 
-/* Piece-square accumulator through the bucket cache: only the squares that
- * differ from the cached position of this bucket are updated. */
-static void psqt_cached(Frame *f, int p) {
-    CacheEntry *e = &bucket_cache[p][f->bucket[p] * 2 + ((f->view[p] & 7) != 0)];
+/* Bring the cached piece-square accumulator for (p, bucket, mirror) up to `squares`. */
+static CacheEntry *psqt_cache_sync(const uint8_t squares[64], int p, int bucket, int view) {
+    CacheEntry *e = &bucket_cache[p][bucket * 2 + ((view & 7) != 0)];
     uint32_t add[64], sub[64];
     int na = 0, ns = 0;
-    for (uint64_t diff = square_diff(e->squares, f->squares); diff; diff &= diff - 1) {
-        int sq = __builtin_ctzll(diff), before = e->squares[sq], after = f->squares[sq];
-        if (before != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], before, sq, p); sub[ns++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
-        if (after != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], after, sq, p); add[na++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
+    for (uint64_t diff = square_diff(e->squares, squares); diff; diff &= diff - 1) {
+        int sq = __builtin_ctzll(diff), before = e->squares[sq], after = squares[sq];
+        if (before != EMPTY_SQUARE) { uint32_t id = psqt_index(bucket, view, before, sq, p); sub[ns++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
+        if (after != EMPTY_SQUARE) { uint32_t id = psqt_index(bucket, view, after, sq, p); add[na++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
     }
-    RowOps ops = {add, sub, na, ns};
-    psqt_rows(e->acc, e->acc, &ops);
-    memcpy(e->squares, f->squares, 64);
-    memcpy(f->psqt[p], e->acc, sizeof e->acc);
+    if (na || ns) {
+        RowOps ops = {add, sub, na, ns};
+        psqt_rows(e->acc, e->acc, &ops);
+        memcpy(e->squares, squares, 64);
+    }
+    return e;
 }
 
-static void threats_scratch(Frame *f, int p) {
+static void threats_scratch(Frame *f, int p, const int16_t *base) {
     uint32_t add[CAP];
     uint8_t view = f->view[p];
     int n = 0;
@@ -925,7 +949,7 @@ static void threats_scratch(Frame *f, int p) {
     }
     n = pawn_pairs(f, f->pawns, view, add, n);
     RowOps ops = {add, NULL, n, 0};
-    aux_rows(f->thr[p], zero_acc, &ops);
+    aux_rows(f->acc[p], base, &ops);
 }
 
 static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cache) {
@@ -989,7 +1013,8 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
         affected_o &= ~changed;
     }
 
-    /* Piece-square part. */
+    /* Piece-square part merged into the single accumulator per perspective. */
+    const int16_t *thr_src[2];
     for (int p = 0; p < 2; p++) {
         if (old && old->view[p] == f->view[p] && old->bucket[p] == f->bucket[p]) {
             uint32_t add[64], sub[64];
@@ -999,12 +1024,24 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
                 if (before != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], before, sq, p); sub[ns++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
                 if (after != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], after, sq, p); add[na++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
             }
-            RowOps ops = {add, sub, na, ns};
-            psqt_rows(f->psqt[p], old->psqt[p], &ops);
+            if (na || ns) {
+                RowOps ops = {add, sub, na, ns};
+                psqt_rows(f->acc[p], old->acc[p], &ops);
+                thr_src[p] = f->acc[p];
+            } else {
+                thr_src[p] = old->acc[p];
+            }
+        } else if (old && old->view[p] == f->view[p] && use_cache) {
+            /* Same mirror, new king bucket: apply (new_psqt - old_psqt) from bucket caches. */
+            CacheEntry *e_old = psqt_cache_sync(old->squares, p, old->bucket[p], old->view[p]);
+            CacheEntry *e_new = psqt_cache_sync(f->squares, p, f->bucket[p], f->view[p]);
+            acc_diff_merge(f->acc[p], old->acc[p], e_new->acc, e_old->acc);
+            thr_src[p] = f->acc[p];
         } else if (use_cache) {
-            psqt_cached(f, p);
+            thr_src[p] = psqt_cache_sync(f->squares, p, f->bucket[p], f->view[p])->acc;
         } else {
             psqt_scratch(f, p);
+            thr_src[p] = f->acc[p];
         }
     }
 
@@ -1019,8 +1056,8 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
         pawn_pairs_both(old, changed, flip_xor, sub0, &ns0, sub1, &ns1);
         RowOps ops0 = {add0, sub0, na0, ns0};
         RowOps ops1 = {add1, sub1, na1, ns1};
-        aux_rows(f->thr[0], old->thr[0], &ops0);
-        aux_rows(f->thr[1], old->thr[1], &ops1);
+        aux_rows(f->acc[0], thr_src[0], &ops0);
+        aux_rows(f->acc[1], thr_src[1], &ops1);
     } else {
         for (int p = 0; p < 2; p++) {
             if (old && old->view[p] == f->view[p]) {
@@ -1031,9 +1068,9 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
                 na = pawn_pairs(f, changed, f->view[p], add, na);
                 ns = pawn_pairs(old, changed, f->view[p], sub, ns);
                 RowOps ops = {add, sub, na, ns};
-                aux_rows(f->thr[p], old->thr[p], &ops);
+                aux_rows(f->acc[p], thr_src[p], &ops);
             } else {
-                threats_scratch(f, p);
+                threats_scratch(f, p, thr_src[p]);
             }
         }
     }
@@ -1163,15 +1200,14 @@ static int finish_avx512(const int32_t *s, int bucket) {
 
 static inline int output_bucket(const Board *b) { return (popcount(b->occ_all) - 2) / 4; }
 
-/* Pairwise CReLU product of the summed accumulators, stm half first. */
+/* Pairwise CReLU product of the accumulator, stm half first. */
 static void activate_scalar(const Frame *f, const Board *b, uint8_t *x) {
     for (int p = 0; p < 2; p++) {
         int side = b->side ^ p;
-        const int16_t *ps = f->psqt[side], *th = f->thr[side];
+        const int16_t *a = f->acc[side];
         for (int i = 0; i < HALF; i++) {
             int k = active_unpack_idx(i);
-            int l = wrap(ps[k] + th[k]), r = wrap(ps[k + HALF] + th[k + HALF]);
-            x[p * HALF + i] = (uint8_t)((clip(l) * clip(r)) >> 9);
+            x[p * HALF + i] = (uint8_t)((clip(a[k]) * clip(a[k + HALF])) >> 9);
         }
     }
 }
@@ -1215,12 +1251,12 @@ static inline int activate_nnz_avx2(const Frame *f, const Board *b, uint8_t *x, 
     int n = 0;
     for (int p = 0; p < 2; p++) {
         int side = b->side ^ p;
-        const int16_t *ps = f->psqt[side], *th = f->thr[side];
+        const int16_t *a = f->acc[side];
         for (int i = 0; i < HALF; i += 32) {
-            __m256i l0 = _mm256_add_epi16(_mm256_load_si256((const void *)(ps + i)), _mm256_load_si256((const void *)(th + i)));
-            __m256i l1 = _mm256_add_epi16(_mm256_load_si256((const void *)(ps + i + 16)), _mm256_load_si256((const void *)(th + i + 16)));
-            __m256i r0 = _mm256_add_epi16(_mm256_load_si256((const void *)(ps + i + HALF)), _mm256_load_si256((const void *)(th + i + HALF)));
-            __m256i r1 = _mm256_add_epi16(_mm256_load_si256((const void *)(ps + i + HALF + 16)), _mm256_load_si256((const void *)(th + i + HALF + 16)));
+            __m256i l0 = _mm256_load_si256((const void *)(a + i));
+            __m256i l1 = _mm256_load_si256((const void *)(a + i + 16));
+            __m256i r0 = _mm256_load_si256((const void *)(a + i + HALF));
+            __m256i r1 = _mm256_load_si256((const void *)(a + i + HALF + 16));
             l0 = _mm256_slli_epi16(_mm256_min_epi16(_mm256_max_epi16(l0, zero), cap), 7);
             l1 = _mm256_slli_epi16(_mm256_min_epi16(_mm256_max_epi16(l1, zero), cap), 7);
             r0 = _mm256_min_epi16(r0, cap);
@@ -1247,12 +1283,12 @@ static inline int activate_nnz_avx512(const Frame *f, const Board *b, uint8_t *x
     int n = 0;
     for (int p = 0; p < 2; p++) {
         int side = b->side ^ p;
-        const int16_t *ps = f->psqt[side], *th = f->thr[side];
+        const int16_t *a = f->acc[side];
         for (int i = 0; i < HALF; i += 64) {
-            __m512i l0 = _mm512_add_epi16(_mm512_load_si512((const void *)(ps + i)), _mm512_load_si512((const void *)(th + i)));
-            __m512i l1 = _mm512_add_epi16(_mm512_load_si512((const void *)(ps + i + 32)), _mm512_load_si512((const void *)(th + i + 32)));
-            __m512i r0 = _mm512_add_epi16(_mm512_load_si512((const void *)(ps + i + HALF)), _mm512_load_si512((const void *)(th + i + HALF)));
-            __m512i r1 = _mm512_add_epi16(_mm512_load_si512((const void *)(ps + i + HALF + 32)), _mm512_load_si512((const void *)(th + i + HALF + 32)));
+            __m512i l0 = _mm512_load_si512((const void *)(a + i));
+            __m512i l1 = _mm512_load_si512((const void *)(a + i + 32));
+            __m512i r0 = _mm512_load_si512((const void *)(a + i + HALF));
+            __m512i r1 = _mm512_load_si512((const void *)(a + i + HALF + 32));
             l0 = _mm512_slli_epi16(_mm512_min_epi16(_mm512_max_epi16(l0, zero), cap), 7);
             l1 = _mm512_slli_epi16(_mm512_min_epi16(_mm512_max_epi16(l1, zero), cap), 7);
             r0 = _mm512_min_epi16(r0, cap);
@@ -1704,11 +1740,13 @@ bool net_load(const unsigned char *bytes, size_t count) {
     bias = (const int16_t *)(data + PACKED_BIAS_OFF);
     psqt_rows = psqt_rows_scalar;
     aux_rows = aux_rows_scalar;
+    acc_diff_merge = acc_diff_merge_scalar;
     forward = forward_scalar;
     net_tier = "scalar";
     if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
         psqt_rows = psqt_rows_avx2;
         aux_rows = aux_rows_avx2;
+        acc_diff_merge = acc_diff_merge_avx2;
         forward = forward_avx2;
         net_tier = "avx2";
         if (__builtin_cpu_supports("avxvnni")) {
@@ -1719,6 +1757,7 @@ bool net_load(const unsigned char *bytes, size_t count) {
     if (use_avx512) {
         psqt_rows = psqt_rows_avx512;
         aux_rows = aux_rows_avx512;
+        acc_diff_merge = acc_diff_merge_avx512;
         forward = forward_avx512;
         net_tier = "avx512";
         if (__builtin_cpu_supports("avx512vnni")) { forward = forward_vnni; net_tier = "avx512-vnni"; }
