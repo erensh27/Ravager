@@ -26,19 +26,22 @@ static Bitboard rank_span(int a, int z) {
 }
 
 static bool attacked_with_occ(const Board *b, int sq, int by, Bitboard occ) {
-    return (pawn_attack_table[by ^ 1][sq] & b->pieces[by][PAWN]) ||
-           (knight_attack_table[sq] & b->pieces[by][KNIGHT]) ||
-           (king_attack_table[sq] & b->pieces[by][KING]) ||
-           (rook_attacks(sq, occ) & (b->pieces[by][ROOK] | b->pieces[by][QUEEN]) & occ) ||
-           (bishop_attacks(sq, occ) & (b->pieces[by][BISHOP] | b->pieces[by][QUEEN]) & occ);
+    if (pawn_attack_table[by ^ 1][sq] & b->pieces[by][PAWN]) return true;
+    if (knight_attack_table[sq] & b->pieces[by][KNIGHT]) return true;
+    if (king_attack_table[sq] & b->pieces[by][KING]) return true;
+    Bitboard rq = (b->pieces[by][ROOK] | b->pieces[by][QUEEN]) & occ;
+    if ((rook_empty_attacks[sq] & rq) && (rook_attacks(sq, occ) & rq)) return true;
+    Bitboard bq = (b->pieces[by][BISHOP] | b->pieces[by][QUEEN]) & occ;
+    return (bishop_empty_attacks[sq] & bq) && (bishop_attacks(sq, occ) & bq);
 }
 
 /* Legal castling moves, encoded king-from to king-destination (g/c file).
  * Works for Chess960: the king and rook paths only have to be free of other
  * pieces, and the king may not pass through or land on an attacked square. */
 static void gen_castling(const Board *b, MoveList *ml) {
+    if (!b->castling_rights || b->checkers) return;
     int side = b->side, opp = side ^ 1;
-    if (!b->pieces[side][KING] || b->checkers) return;
+    if (!b->pieces[side][KING]) return;
     int king = lsb(b->pieces[side][KING]);
     if (rank_of(king) != 7 * side) return;
     for (int i = 2 * side; i < 2 * side + 2; i++) {
@@ -161,7 +164,7 @@ void generate_moves(Board *b, MoveList *ml) {
 
 /* Captures + promotions (incl. quiet promotion pushes) + EP for quiescence */
 void generate_captures(Board *b, MoveList *ml) {
-    ml->count = 0;
+    Move *cur = ml->moves;
     int side = b->side, opp = side ^ 1;
     Bitboard enemy = b->occupancy[opp];
     Bitboard occ   = b->occ_all;
@@ -169,7 +172,7 @@ void generate_captures(Board *b, MoveList *ml) {
 
     int king_sq = lsb(b->pieces[side][KING]);
     Bitboard km = king_attack_table[king_sq] & enemy;
-    while (km) add_move(ml, encode_move(king_sq, lsb_pop(&km), FLAG_NORMAL, 0));
+    while (km) *cur++ = encode_move(king_sq, lsb_pop(&km), FLAG_NORMAL, 0);
 
     Bitboard pawns = b->pieces[side][PAWN];
     Bitboard promo_rank = (side == WHITE) ? RANK_7 : RANK_2;
@@ -182,59 +185,78 @@ void generate_captures(Board *b, MoveList *ml) {
                                   : ((pawns_normal & NOT_FILE_H) >> 7) & enemy;
     while (cl) {
         int to = lsb_pop(&cl);
-        add_move(ml, encode_move((side == WHITE) ? to - 7 : to + 9, to, FLAG_NORMAL, 0));
+        *cur++ = encode_move((side == WHITE) ? to - 7 : to + 9, to, FLAG_NORMAL, 0);
     }
     while (cr) {
         int to = lsb_pop(&cr);
-        add_move(ml, encode_move((side == WHITE) ? to - 9 : to + 7, to, FLAG_NORMAL, 0));
+        *cur++ = encode_move((side == WHITE) ? to - 9 : to + 7, to, FLAG_NORMAL, 0);
     }
 
     Bitboard pone = (side == WHITE) ? (pawns_promo << 8) : (pawns_promo >> 8);
     pone &= ~occ;
-    while (pone) { int to = lsb_pop(&pone); add_pawn_promotions(ml, to - up, to, FLAG_PROMO); }
+    while (pone) {
+        int to = lsb_pop(&pone), from = to - up;
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_QUEEN);
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_KNIGHT);
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_ROOK);
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_BISHOP);
+    }
 
     Bitboard pcl = (side == WHITE) ? ((pawns_promo & NOT_FILE_A) << 7) & enemy
                                    : ((pawns_promo & NOT_FILE_A) >> 9) & enemy;
     Bitboard pcr = (side == WHITE) ? ((pawns_promo & NOT_FILE_H) << 9) & enemy
                                    : ((pawns_promo & NOT_FILE_H) >> 7) & enemy;
-    while (pcl) { int to = lsb_pop(&pcl); add_pawn_promotions(ml, (side == WHITE) ? to - 7 : to + 9, to, FLAG_PROMO); }
-    while (pcr) { int to = lsb_pop(&pcr); add_pawn_promotions(ml, (side == WHITE) ? to - 9 : to + 7, to, FLAG_PROMO); }
+    while (pcl) {
+        int to = lsb_pop(&pcl), from = (side == WHITE) ? to - 7 : to + 9;
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_QUEEN);
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_KNIGHT);
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_ROOK);
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_BISHOP);
+    }
+    while (pcr) {
+        int to = lsb_pop(&pcr), from = (side == WHITE) ? to - 9 : to + 7;
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_QUEEN);
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_KNIGHT);
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_ROOK);
+        *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_BISHOP);
+    }
 
     if (b->ep_square != NO_SQUARE) {
         Bitboard ep_cap = pawn_attack_table[opp][b->ep_square] & pawns;
         while (ep_cap)
-            add_move(ml, encode_move(lsb_pop(&ep_cap), b->ep_square, FLAG_EP, 0));
+            *cur++ = encode_move(lsb_pop(&ep_cap), b->ep_square, FLAG_EP, 0);
     }
 
     Bitboard knights = b->pieces[side][KNIGHT];
     while (knights) {
         int from = lsb_pop(&knights);
         Bitboard t = knight_attack_table[from] & enemy;
-        while (t) add_move(ml, encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0));
+        while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
     }
     Bitboard bishops = b->pieces[side][BISHOP];
     while (bishops) {
         int from = lsb_pop(&bishops);
         Bitboard t = bishop_attacks(from, occ) & enemy;
-        while (t) add_move(ml, encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0));
+        while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
     }
     Bitboard rooks = b->pieces[side][ROOK];
     while (rooks) {
         int from = lsb_pop(&rooks);
         Bitboard t = rook_attacks(from, occ) & enemy;
-        while (t) add_move(ml, encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0));
+        while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
     }
     Bitboard queens = b->pieces[side][QUEEN];
     while (queens) {
         int from = lsb_pop(&queens);
         Bitboard t = queen_attacks(from, occ) & enemy;
-        while (t) add_move(ml, encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0));
+        while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
     }
+    ml->count = (int)(cur - ml->moves);
 }
 
 /* Fully legal check evasions, using the board's maintained checkers and pins. */
 void generate_evasions(Board *b, MoveList *ml) {
-    ml->count = 0;
+    Move *cur = ml->moves;
     int side = b->side, opp = side ^ 1;
     int king_sq = lsb(b->pieces[side][KING]);
     Bitboard own = b->occupancy[side];
@@ -242,18 +264,19 @@ void generate_evasions(Board *b, MoveList *ml) {
     Bitboard occ = b->occ_all;
 
     Bitboard checkers = b->checkers;
-    int num_checkers = popcount(checkers);
+    bool double_check = (checkers & (checkers - 1)) != 0;
 
     /* King moves (occupancy-aware so captures of protected pieces fail) */
     {
         Bitboard km = king_attack_table[king_sq] & ~own;
+        Bitboard occ_nok = occ & ~(1ULL << king_sq);
         while (km) {
             int to = lsb_pop(&km);
-            bool att = attacked_with_occ(b, to, opp, occ & ~(1ULL << king_sq));
-            if (!att) add_move(ml, encode_move(king_sq, to, FLAG_NORMAL, 0));
+            if (!attacked_with_occ(b, to, opp, occ_nok))
+                *cur++ = encode_move(king_sq, to, FLAG_NORMAL, 0);
         }
     }
-    if (num_checkers >= 2) return;   /* double check: king moves only */
+    if (double_check) { ml->count = (int)(cur - ml->moves); return; }
 
     int checker_sq = lsb(checkers);
     Bitboard check_mask = checkers | between_table[king_sq][checker_sq];
@@ -274,30 +297,38 @@ void generate_evasions(Board *b, MoveList *ml) {
             int to1 = from + push_dir;
             if (to1 >= 0 && to1 < 64 && !(occ & (1ULL << to1))) {
                 if ((1ULL << to1) & check_mask & pin_ray) {
-                    if ((1ULL << from) & promo_rank)
-                        add_pawn_promotions(ml, from, to1, FLAG_PROMO);
-                    else
-                        add_move(ml, encode_move(from, to1, FLAG_NORMAL, 0));
+                    if ((1ULL << from) & promo_rank) {
+                        *cur++ = encode_move(from, to1, FLAG_PROMO, PROMO_QUEEN);
+                        *cur++ = encode_move(from, to1, FLAG_PROMO, PROMO_KNIGHT);
+                        *cur++ = encode_move(from, to1, FLAG_PROMO, PROMO_ROOK);
+                        *cur++ = encode_move(from, to1, FLAG_PROMO, PROMO_BISHOP);
+                    } else {
+                        *cur++ = encode_move(from, to1, FLAG_NORMAL, 0);
+                    }
                 }
                 if ((1ULL << from) & start_rank) {
                     int to2 = to1 + push_dir;
                     if (!(occ & (1ULL << to2)) && ((1ULL << to2) & check_mask & pin_ray))
-                        add_move(ml, encode_move(from, to2, FLAG_NORMAL, 0));
+                        *cur++ = encode_move(from, to2, FLAG_NORMAL, 0);
                 }
             }
 
             Bitboard cap_targets = pawn_attack_table[side][from] & enemy & check_mask & pin_ray;
             while (cap_targets) {
                 int to = lsb_pop(&cap_targets);
-                if ((1ULL << to) & promo_dest)
-                    add_pawn_promotions(ml, from, to, FLAG_PROMO);
-                else
-                    add_move(ml, encode_move(from, to, FLAG_NORMAL, 0));
+                if ((1ULL << to) & promo_dest) {
+                    *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_QUEEN);
+                    *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_KNIGHT);
+                    *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_ROOK);
+                    *cur++ = encode_move(from, to, FLAG_PROMO, PROMO_BISHOP);
+                } else {
+                    *cur++ = encode_move(from, to, FLAG_NORMAL, 0);
+                }
             }
 
             if (b->ep_square != NO_SQUARE && (pawn_attack_table[side][from] & (1ULL << b->ep_square))) {
                 Move ep = encode_move(from, b->ep_square, FLAG_EP, 0);
-                if (move_is_legal(b, ep)) add_move(ml, ep);
+                if (move_is_legal(b, ep)) *cur++ = ep;
             }
         }
     }
@@ -308,7 +339,7 @@ void generate_evasions(Board *b, MoveList *ml) {
         while (knights) {
             int from = lsb_pop(&knights);
             Bitboard t = knight_attack_table[from] & ~own & check_mask;
-            while (t) add_move(ml, encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0));
+            while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
         }
     }
     /* Bishops */
@@ -318,7 +349,7 @@ void generate_evasions(Board *b, MoveList *ml) {
             int from = lsb_pop(&bishops);
             Bitboard pin_ray = (pinned & (1ULL << from)) ? ray_table[king_sq][from] : ~0ULL;
             Bitboard t = bishop_attacks(from, occ) & ~own & check_mask & pin_ray;
-            while (t) add_move(ml, encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0));
+            while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
         }
     }
     /* Rooks */
@@ -328,7 +359,7 @@ void generate_evasions(Board *b, MoveList *ml) {
             int from = lsb_pop(&rooks);
             Bitboard pin_ray = (pinned & (1ULL << from)) ? ray_table[king_sq][from] : ~0ULL;
             Bitboard t = rook_attacks(from, occ) & ~own & check_mask & pin_ray;
-            while (t) add_move(ml, encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0));
+            while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
         }
     }
     /* Queens */
@@ -338,9 +369,10 @@ void generate_evasions(Board *b, MoveList *ml) {
             int from = lsb_pop(&queens);
             Bitboard pin_ray = (pinned & (1ULL << from)) ? ray_table[king_sq][from] : ~0ULL;
             Bitboard t = queen_attacks(from, occ) & ~own & check_mask & pin_ray;
-            while (t) add_move(ml, encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0));
+            while (t) *cur++ = encode_move(from, lsb_pop(&t), FLAG_NORMAL, 0);
         }
     }
+    ml->count = (int)(cur - ml->moves);
 }
 
 /* Quiet moves: everything generate_captures() leaves out (appended to ml). */
@@ -396,11 +428,6 @@ void generate_quiets(Board *b, MoveList *ml) {
     generate_quiets_into(b, ml);
 }
 
-bool move_is_noisy(const Board *b, Move m) {
-    if (move_is_castle(m)) return false;
-    return move_is_promo(m) || move_is_ep(m) || (b->occ_all & (1ULL << move_to(m)));
-}
-
 static Bitboard piece_attacks(int pt, int side, int sq, Bitboard occ) {
     switch (pt) {
         case PAWN:   return pawn_attack_table[side][sq];
@@ -418,7 +445,7 @@ bool move_is_pseudo_legal(const Board *b, Move m) {
     int side = b->side, from = move_from(m), to = move_to(m), flags = move_flags(m);
     Bitboard from_bb = 1ULL << from, to_bb = 1ULL << to;
     if (!(b->occupancy[side] & from_bb)) return false;
-    int pt = b->piece_on[from] % 6;
+    int pt = b->piece_on[from] - side * 6;
 
     if (flags == FLAG_CASTLE) {
         if (pt != KING) return false;
@@ -465,7 +492,8 @@ bool move_is_legal(const Board *b, Move m) {
         Bitboard bq = b->pieces[them][BISHOP] | b->pieces[them][QUEEN];
         Bitboard others = b->checkers & ~(1ULL << cap);
         if (others & (b->pieces[them][KNIGHT] | b->pieces[them][PAWN])) return false;
-        return !(rook_attacks(ksq, occ) & rq) && !(bishop_attacks(ksq, occ) & bq);
+        return !((rook_empty_attacks[ksq] & rq) && (rook_attacks(ksq, occ) & rq)) &&
+               !((bishop_empty_attacks[ksq] & bq) && (bishop_attacks(ksq, occ) & bq));
     }
     if (b->checkers) {
         if (b->checkers & (b->checkers - 1)) return false;
@@ -481,24 +509,37 @@ bool move_gives_check(const Board *b, Move m) {
     int side = b->side, them = side ^ 1;
     int from = move_from(m), to = move_to(m);
     int eksq = lsb(b->pieces[them][KING]);
+    Bitboard eksq_bb = 1ULL << eksq;
     Bitboard occ = (b->occ_all ^ (1ULL << from)) | (1ULL << to);
-    int pt = b->piece_on[from] % 6;
+    int pt = b->piece_on[from] - side * 6;
 
     if (move_is_castle(m)) {
         int i = 2 * side + (file_of(to) == 2);
         int rf = b->castle_rook[i], rt = 8 * rank_of(to) + (file_of(to) == 6 ? 5 : 3);
         occ = (b->occ_all & ~((1ULL << from) | (1ULL << rf))) | (1ULL << to) | (1ULL << rt);
-        return (rook_attacks(rt, occ) & (1ULL << eksq)) != 0;
+        return (rook_empty_attacks[rt] & eksq_bb) && (rook_attacks(rt, occ) & eksq_bb);
     }
-    if (move_is_ep(m)) occ ^= 1ULL << ((side == WHITE) ? to - 8 : to + 8);
+    bool is_ep = move_is_ep(m);
+    if (is_ep) occ ^= 1ULL << ((side == WHITE) ? to - 8 : to + 8);
     if (move_is_promo(m)) {
         static const int promo_piece[] = {KNIGHT, BISHOP, ROOK, QUEEN};
         pt = promo_piece[move_promo(m)];
     }
-    if (piece_attacks(pt, side, to, occ) & (1ULL << eksq)) return true;
-    /* Discovered check by a slider behind the moved piece. */
+    switch (pt) {
+        case PAWN:   if (pawn_attack_table[side][to] & eksq_bb) return true; break;
+        case KNIGHT: if (knight_attack_table[to] & eksq_bb) return true; break;
+        case BISHOP: if ((bishop_empty_attacks[to] & eksq_bb) && (bishop_attacks(to, occ) & eksq_bb)) return true; break;
+        case ROOK:   if ((rook_empty_attacks[to] & eksq_bb) && (rook_attacks(to, occ) & eksq_bb)) return true; break;
+        case QUEEN:
+            if (((rook_empty_attacks[to] & eksq_bb) && (rook_attacks(to, occ) & eksq_bb)) ||
+                ((bishop_empty_attacks[to] & eksq_bb) && (bishop_attacks(to, occ) & eksq_bb))) return true;
+            break;
+        default: if (king_attack_table[to] & eksq_bb) return true; break;
+    }
+    /* Discovered check by a slider behind the moved (or en-passant captured) piece. */
+    Bitboard vacated = is_ep ? ((1ULL << from) | (1ULL << ((side == WHITE) ? to - 8 : to + 8))) : (1ULL << from);
     Bitboard rq = (b->pieces[side][ROOK] | b->pieces[side][QUEEN]) & ~(1ULL << from);
-    if ((rook_empty_attacks[eksq] & rq) && (rook_attacks(eksq, occ) & rq)) return true;
+    if ((rook_empty_attacks[eksq] & vacated) && (rook_empty_attacks[eksq] & rq) && (rook_attacks(eksq, occ) & rq)) return true;
     Bitboard bq = (b->pieces[side][BISHOP] | b->pieces[side][QUEEN]) & ~(1ULL << from);
-    return (bishop_empty_attacks[eksq] & bq) && (bishop_attacks(eksq, occ) & bq);
+    return (bishop_empty_attacks[eksq] & vacated) && (bishop_empty_attacks[eksq] & bq) && (bishop_attacks(eksq, occ) & bq);
 }

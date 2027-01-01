@@ -45,13 +45,16 @@ static void init_zobrist(void) {
 
 /* Auxiliary keys for correction/pawn histories. XOR is its own inverse, so
  * unmake_move restores them through the same helpers. */
+static inline void toggle_keys_val(Board *b, int color, int piece, uint64_t k) {
+    uint64_t p_mask = -(uint64_t)(piece == PAWN);
+    uint64_t m_mask = -(uint64_t)(((1u << piece) & ((1u << KNIGHT) | (1u << BISHOP) | (1u << KING))) != 0);
+    b->pawn_key ^= k & p_mask;
+    b->nonpawn_key[color] ^= k & ~p_mask;
+    b->minor_key ^= k & m_mask;
+}
+
 static inline void toggle_keys(Board *b, int color, int piece, int sq) {
-    uint64_t k = zobrist_piece[color][piece][sq];
-    if (piece == PAWN) b->pawn_key ^= k;
-    else {
-        b->nonpawn_key[color] ^= k;
-        if (piece == KNIGHT || piece == BISHOP || piece == KING) b->minor_key ^= k;
-    }
+    toggle_keys_val(b, color, piece, zobrist_piece[color][piece][sq]);
 }
 
 static inline void put_piece(Board *b, int color, int piece, int sq) {
@@ -72,15 +75,16 @@ static inline void remove_piece(Board *b, int color, int piece, int sq) {
     b->piece_on[sq] = EMPTY_SQUARE;
 }
 
-static inline void move_piece_bb(Board *b, int color, int piece, int from, int to) {
+static inline uint64_t move_piece_bb(Board *b, int color, int piece, int from, int to) {
     Bitboard bits = (1ULL << from) | (1ULL << to);
-    toggle_keys(b, color, piece, from);
-    toggle_keys(b, color, piece, to);
+    uint64_t k = zobrist_piece[color][piece][from] ^ zobrist_piece[color][piece][to];
+    toggle_keys_val(b, color, piece, k);
     b->pieces[color][piece] ^= bits;
     b->occupancy[color]     ^= bits;
     b->occ_all              ^= bits;
     b->piece_on[from] = EMPTY_SQUARE;
     b->piece_on[to]   = (uint8_t)(color * 6 + piece);
+    return k;
 }
 
 int board_game_phase(const Board *b) {
@@ -251,9 +255,10 @@ bool is_square_attacked(const Board *b, int sq, int attacker_side) {
     if (pawn_attack_table[attacker_side^1][sq] & b->pieces[attacker_side][PAWN])   return true;
     if (knight_attack_table[sq] & b->pieces[attacker_side][KNIGHT])                return true;
     if (king_attack_table[sq]   & b->pieces[attacker_side][KING])                  return true;
-    if (rook_attacks(sq, occ)   & (b->pieces[attacker_side][ROOK]   | b->pieces[attacker_side][QUEEN])) return true;
-    if (bishop_attacks(sq, occ) & (b->pieces[attacker_side][BISHOP] | b->pieces[attacker_side][QUEEN])) return true;
-    return false;
+    Bitboard rq = b->pieces[attacker_side][ROOK] | b->pieces[attacker_side][QUEEN];
+    if ((rook_empty_attacks[sq] & rq) && (rook_attacks(sq, occ) & rq))             return true;
+    Bitboard bq = b->pieces[attacker_side][BISHOP] | b->pieces[attacker_side][QUEEN];
+    return (bishop_empty_attacks[sq] & bq) && (bishop_attacks(sq, occ) & bq);
 }
 
 bool is_in_check(const Board *b, int side) {
@@ -271,6 +276,23 @@ Bitboard all_attackers_to(const Board *b, int sq, Bitboard occ) {
                                        b->pieces[WHITE][QUEEN]  | b->pieces[BLACK][QUEEN])) |
            (bishop_attacks(sq, occ) & (b->pieces[WHITE][BISHOP] | b->pieces[BLACK][BISHOP] |
                                        b->pieces[WHITE][QUEEN]  | b->pieces[BLACK][QUEEN]));
+}
+
+static inline void board_update_pinned_only(Board *b) {
+    int us = b->side, them = us ^ 1;
+    b->pinned = 0;
+    if (!b->pieces[us][KING]) return;
+    int ksq = lsb(b->pieces[us][KING]);
+    Bitboard occ = b->occ_all;
+    Bitboard rq = b->pieces[them][ROOK] | b->pieces[them][QUEEN];
+    Bitboard bq = b->pieces[them][BISHOP] | b->pieces[them][QUEEN];
+    Bitboard snipers = (rook_empty_attacks[ksq] & rq) | (bishop_empty_attacks[ksq] & bq);
+    while (snipers) {
+        int s = lsb_pop(&snipers);
+        Bitboard between = between_table[ksq][s] & occ;
+        if (between && !(between & (between - 1)) && (between & b->occupancy[us]))
+            b->pinned |= between;
+    }
 }
 
 /* Checkers of the side to move and its absolutely pinned pieces. */
@@ -329,7 +351,7 @@ void make_move(Board *b, Move m) {
     u->half_move_clock = b->half_move_clock;
     u->captured_piece = NO_PIECE;
 
-    int piece = b->piece_on[from] % 6;
+    int piece = b->piece_on[from] - side * 6;
     int placed = piece;
 
     if (b->ep_square != NO_SQUARE) {
@@ -341,7 +363,7 @@ void make_move(Board *b, Move m) {
     if (flags == FLAG_EP) cap_sq = (side == WHITE) ? to - 8 : to + 8;
 
     if (flags == FLAG_EP || (b->occupancy[opp] & (1ULL << cap_sq))) {
-        int captured = (flags == FLAG_EP) ? PAWN : (b->piece_on[cap_sq] % 6);
+        int captured = (flags == FLAG_EP) ? PAWN : (b->piece_on[cap_sq] - opp * 6);
         u->captured_piece = (uint8_t)captured;
         b->hash ^= zobrist_piece[opp][captured][cap_sq];
         remove_piece(b, opp, captured, cap_sq);
@@ -353,13 +375,11 @@ void make_move(Board *b, Move m) {
     }
 
     if (__builtin_expect(flags == FLAG_NORMAL, 1)) {
-        b->hash ^= zobrist_piece[side][piece][from] ^ zobrist_piece[side][piece][to];
-        move_piece_bb(b, side, piece, from, to);
+        b->hash ^= move_piece_bb(b, side, piece, from, to);
     } else if (flags == FLAG_CASTLE) {
         castle_relocate(b, side, from, to, false);
     } else if (flags != FLAG_PROMO) {
-        b->hash ^= zobrist_piece[side][piece][from] ^ zobrist_piece[side][piece][to];
-        move_piece_bb(b, side, piece, from, to);
+        b->hash ^= move_piece_bb(b, side, piece, from, to);
     } else {
         b->hash ^= zobrist_piece[side][piece][from] ^ zobrist_piece[side][placed][to];
         remove_piece(b, side, piece, from);
@@ -374,7 +394,7 @@ void make_move(Board *b, Move m) {
 
     /* Only set ep square if an enemy pawn could actually capture there
      * (keeps hash keys cleaner — conditional ep) */
-    if (piece == PAWN && abs(to - from) == 16) {
+    if (piece == PAWN && (to ^ from) == 16) {
         int ep = (side == WHITE) ? from + 8 : from - 8;
         if (pawn_attack_table[side][ep] & b->pieces[opp][PAWN]) {
             b->ep_square = (uint8_t)ep;
@@ -409,13 +429,13 @@ void unmake_move(Board *b, Move m) {
     b->half_move_clock = u->half_move_clock;
 
     int from = move_from(m), to = move_to(m), flags = move_flags(m);
-    int placed = b->piece_on[to] % 6;
+    int placed = b->piece_on[to] - side * 6;
     int piece = placed;
     if (flags == FLAG_PROMO) piece = PAWN;
 
     if (flags == FLAG_CASTLE) castle_relocate(b,side,from,to,true);
     else if (flags != FLAG_PROMO) {
-        move_piece_bb(b, side, piece, to, from);
+        (void)move_piece_bb(b, side, piece, to, from);
     } else {
         remove_piece(b, side, placed, to);
         put_piece(b, side, piece, from);
@@ -446,7 +466,8 @@ void make_null_move(Board *b) {
     b->side ^= 1;
     b->ply++;
     b->game_ply++;
-    board_update_check_info(b);
+    b->checkers = 0;
+    board_update_pinned_only(b);
 }
 
 void unmake_null_move(Board *b) {

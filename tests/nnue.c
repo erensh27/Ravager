@@ -17,6 +17,7 @@ static void test_rows(void) {
                 scalar(expected, src, &o);
                 for (int tier = 0; tier < 2; tier++) {
                     if (!__builtin_cpu_supports("avx2")) continue;
+                    if (aux && (bool)tier != net_avx512_pack) continue;
                     if (tier && !(__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw"))) continue;
                     void (*kernel)(int16_t *, const int16_t *, const RowOps *) = tier
                         ? (aux ? aux_rows_avx512 : psqt_rows_avx512)
@@ -55,11 +56,16 @@ static void test_pair_features(void) {
                     count++;
                 }
             uint32_t ids[CAP];
-            int n = pawn_pairs(&f, changed, p, ids, 0);
+            int n = pawn_pairs(&f, changed, f.view[p], ids, 0);
             assert(n == count);
             for (int i = 0; i < n; i++) {
-                assert(ids[i] < 4560 && expected[ids[i]]);
-                expected[ids[i]] = false;
+                assert(ids[i] >= THREAT_ORBITS * 4 && ids[i] < PACKED_AUX);
+                uint32_t orb = (ids[i] >> 2) - THREAT_ORBITS;
+                uint32_t odd = (ids[i] >> 2) & 1u;
+                uint32_t vi = (ids[i] & 3u) ^ (odd << 1);
+                uint32_t raw_id = pp_rep_ids[orb][vi];
+                assert(raw_id < 4560 && expected[raw_id]);
+                expected[raw_id] = false;
             }
         }
     }
@@ -69,17 +75,19 @@ static void verify(Board *b) {
     Frame scratch, exact;
     Frame *f = sync_frame(b, &scratch, false);
     build_frame(&exact, b, NULL, false);
-    assert(!memcmp(f->psqt, exact.psqt, sizeof f->psqt));
-    assert(!memcmp(f->thr, exact.thr, sizeof f->thr));
+    assert(!memcmp(f->acc, exact.acc, sizeof f->acc));
     int score = forward_scalar(&exact, b);
     assert(net_eval(b, false) == score);
     assert(net_eval(b, false) == score);  /* Repeated reads use the cached head. */
     assert(net_eval(b, true) == score);
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
+    if (!net_avx512_pack && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
         assert(forward_avx2(f, b) == score);
-    if (__builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
+    if (!net_avx512_pack && __builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
         assert(forward_avxvnni(f, b) == score);
-    if (__builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512bw") &&
+    if (net_avx512_pack && __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma"))
+        assert(forward_avx512(f, b) == score);
+    if (net_avx512_pack && __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512bw") &&
         __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma"))
         assert(forward_vnni(f, b) == score);
     checked++;
@@ -111,7 +119,7 @@ static void visit(Board *b, int depth) {
 static void test_groups(void) {
     if (!__builtin_cpu_supports("avx2")) return;
     _Alignas(32) uint8_t x[WIDTH];
-    uint16_t idx[256];
+    uint8_t idx[256 + 16];
     for (unsigned mask = 0; mask < 256; mask++) {
         memset(x, 0, sizeof x);
         for (int g = 0; g < 256; g++)

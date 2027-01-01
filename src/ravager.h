@@ -186,7 +186,10 @@ void generate_quiets_into(const Board *b, MoveList *ml); /* appends to ml */
 bool move_is_pseudo_legal(const Board *b, Move m);
 bool move_is_legal(const Board *b, Move m);       /* for pseudo-legal moves */
 bool move_gives_check(const Board *b, Move m);
-bool move_is_noisy(const Board *b, Move m);       /* capture or promotion */
+static inline bool move_is_noisy(const Board *b, Move m) {       /* capture or promotion */
+    if (move_is_castle(m)) return false;
+    return move_is_promo(m) || move_is_ep(m) || (b->occ_all & (1ULL << move_to(m)));
+}
 
 /* Board */
 bool parse_fen(Board *b, const char *fen);
@@ -204,10 +207,10 @@ extern uint64_t zobrist_side;
 static inline uint64_t board_hash_after(const Board *b, Move m) {
     uint64_t h = b->hash ^ zobrist_side;
     int from = move_from(m), to = move_to(m), side = b->side;
-    int p = b->piece_on[from] % 6;
+    int p = b->piece_on[from] - side * 6;
     h ^= zobrist_piece[side][p][from] ^ zobrist_piece[side][p][to];
     int cap = b->piece_on[to];
-    if (cap != EMPTY_SQUARE) h ^= zobrist_piece[side ^ 1][cap % 6][to];
+    if (cap != EMPTY_SQUARE) h ^= zobrist_piece[side ^ 1][cap - (side ^ 1) * 6][to];
     return h;
 }
 void board_update_check_info(Board *b);
