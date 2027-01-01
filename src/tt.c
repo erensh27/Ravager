@@ -138,9 +138,10 @@ void tt_store(uint64_t hash, int ply, Move move, int score, int eval,
     TTEntry *slot = &bucket->entry[0];
     int slot_depth = TT_READ(slot->depth);
     int slot_age = age_of(slot);
+    uint16_t slot_key = slot_depth ? TT_READ(slot->key) : 0;
     bool same = false;
-    if (!slot_depth || TT_READ(slot->key) == key) {
-        same = slot_depth && TT_READ(slot->key) == key;
+    if (!slot_depth || slot_key == key) {
+        same = slot_depth != 0;
     } else {
         int slot_val = slot_depth - 4 * slot_age;
         for (int i = 1; i < BUCKET_SIZE; i++) {

@@ -69,6 +69,22 @@ Bitboard bishop_attacks(int sq, Bitboard occ);
 Bitboard queen_attacks(int sq, Bitboard occ);
 #endif
 
+static inline bool is_insufficient_material(const Board *b) {
+    int cnt = popcount(b->occ_all);
+    if (cnt > 4) return false;
+    if (cnt == 2) return true;
+    if (cnt == 3)
+        return (b->pieces[WHITE][BISHOP] | b->pieces[BLACK][BISHOP] |
+                b->pieces[WHITE][KNIGHT] | b->pieces[BLACK][KNIGHT]) != 0;
+    if (popcount(b->pieces[WHITE][BISHOP]) == 1 &&
+        popcount(b->pieces[BLACK][BISHOP]) == 1) {
+        int wsq = lsb(b->pieces[WHITE][BISHOP]);
+        int bsq = lsb(b->pieces[BLACK][BISHOP]);
+        return ((rank_of(wsq) + file_of(wsq)) & 1) == ((rank_of(bsq) + file_of(bsq)) & 1);
+    }
+    return false;
+}
+
 void init_bitboards(void);
 
 #endif

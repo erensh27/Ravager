@@ -13,7 +13,7 @@ static int captured_value(const Board *b, Move m) {
     if (move_is_castle(m)) return 0;
     if (move_is_ep(m)) return see_values[PAWN];
     int to = move_to(m);
-    int v = (b->occ_all & (1ULL << to)) ? see_values[b->piece_on[to] % 6] : 0;
+    int v = (b->occ_all & (1ULL << to)) ? see_values[b->piece_on[to] - (b->side ^ 1) * 6] : 0;
     if (move_is_promo(m)) {
         static const int promo_piece[] = {KNIGHT, BISHOP, ROOK, QUEEN};
         v += see_values[promo_piece[move_promo(m)]] - see_values[PAWN];
@@ -25,7 +25,7 @@ bool see_ge(const Board *b, Move m, int threshold) {
     if (move_is_castle(m)) return 0 >= threshold;
     int from = move_from(m), to = move_to(m);
 
-    int next = b->piece_on[from] % 6;
+    int next = b->piece_on[from] - b->side * 6;
     if (move_is_promo(m)) {
         static const int promo_piece[] = {KNIGHT, BISHOP, ROOK, QUEEN};
         next = promo_piece[move_promo(m)];
@@ -35,23 +35,28 @@ bool see_ge(const Board *b, Move m, int threshold) {
     balance -= see_values[next];
     if (balance >= 0) return true;          /* losing the mover still passes */
 
-    Bitboard bishops = b->pieces[WHITE][BISHOP] | b->pieces[BLACK][BISHOP] |
-                       b->pieces[WHITE][QUEEN]  | b->pieces[BLACK][QUEEN];
-    Bitboard rooks   = b->pieces[WHITE][ROOK]   | b->pieces[BLACK][ROOK]   |
-                       b->pieces[WHITE][QUEEN]  | b->pieces[BLACK][QUEEN];
+    Bitboard queens  = b->pieces[WHITE][QUEEN]  | b->pieces[BLACK][QUEEN];
+    Bitboard bishops = b->pieces[WHITE][BISHOP] | b->pieces[BLACK][BISHOP] | queens;
+    Bitboard rooks   = b->pieces[WHITE][ROOK]   | b->pieces[BLACK][ROOK]   | queens;
     Bitboard occ = (b->occ_all ^ (1ULL << from)) | (1ULL << to);
     if (move_is_ep(m)) occ ^= 1ULL << ((b->side == WHITE) ? to - 8 : to + 8);
 
     Bitboard attackers = all_attackers_to(b, to, occ) & occ;
-    int kings[2] = {lsb(b->pieces[WHITE][KING]), lsb(b->pieces[BLACK][KING])};
-    Bitboard pinners[2];
-    for (int c = 0; c < 2; c++)
-        pinners[c] = ((rook_empty_attacks[kings[c]] & rooks) |
-                      (bishop_empty_attacks[kings[c]] & bishops)) & b->occupancy[c ^ 1] & ~(1ULL << to);
+    int kings[2] = {0, 0};
+    Bitboard pinners[2] = {0, 0};
+    bool pinners_ready[2] = {false, false};
     int side = b->side ^ 1;
 
     for (;;) {
         Bitboard mine = attackers & b->occupancy[side];
+        if (!mine) break;
+        if (!pinners_ready[side]) {
+            kings[side] = lsb(b->pieces[side][KING]);
+            pinners[side] = ((rook_empty_attacks[kings[side]] & rooks) |
+                             (bishop_empty_attacks[kings[side]] & bishops)) &
+                            b->occupancy[side ^ 1] & ~(1ULL << to);
+            pinners_ready[side] = true;
+        }
         /* Recompute blockers as exchanges uncover pins or remove pinners.
          * A pinned recapture is legal only along its king's pin ray. */
         Bitboard active_pins = pinners[side] & occ;
@@ -63,11 +68,15 @@ bool see_ge(const Board *b, Move m, int threshold) {
                     !(ray_table[kings[side]][sniper] & (1ULL << to)))
                     mine &= ~blockers;
             } while (active_pins);
+            if (!mine) break;
         }
-        if (!mine) break;
-        for (next = PAWN; next <= KING; next++)
-            if (mine & b->pieces[side][next]) break;
-        Bitboard pick = mine & b->pieces[side][next];
+        Bitboard pick;
+        if      ((pick = mine & b->pieces[side][PAWN]))   next = PAWN;
+        else if ((pick = mine & b->pieces[side][KNIGHT])) next = KNIGHT;
+        else if ((pick = mine & b->pieces[side][BISHOP])) next = BISHOP;
+        else if ((pick = mine & b->pieces[side][ROOK]))   next = ROOK;
+        else if ((pick = mine & b->pieces[side][QUEEN]))  next = QUEEN;
+        else { pick = mine & b->pieces[side][KING]; next = KING; }
         occ ^= pick & -pick;
         if (next == PAWN || next == BISHOP || next == QUEEN)
             attackers |= bishop_attacks(to, occ) & bishops;

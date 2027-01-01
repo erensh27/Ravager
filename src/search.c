@@ -31,8 +31,10 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
-bool is_insufficient_material(const Board *b);  /* evaluate.c */
 void eval_clear_pawn_hash(void);                /* evaluate.c */
 
 int search_verbose = 1;
@@ -276,7 +278,7 @@ static inline int draw_score(ThreadData *t) {
 
 static inline int captured_type(const Board *b, Move m) {
     if (move_is_ep(m) || b->piece_on[move_to(m)] == EMPTY_SQUARE) return PAWN;
-    return b->piece_on[move_to(m)] % 6;
+    return b->piece_on[move_to(m)] - (b->side ^ 1) * 6;
 }
 
 static inline bool has_bit(Bitboard bb, int sq) { return (bb >> sq) & 1; }
@@ -387,6 +389,7 @@ static int tactical_stat(const ThreadData *t, const Stack *ss, Move m, int piece
 }
 
 static void update_main(ThreadData *t, Bitboard threats, int side, int from, int to, int piece, int delta) {
+    if (!delta) return;
     int ft = has_bit(threats, from), tt = has_bit(threats, to);
     gravity(&t->piece_to[ft][tt][piece][to], t->piece_to[ft][tt][piece][to], delta, MAX_HISTORY);
     gravity(&t->from_to[side][ft][tt][from][to], t->from_to[side][ft][tt][from][to], delta, MAX_HISTORY);
@@ -401,7 +404,8 @@ static void update_cont_scaled(Stack *ss, int piece, int to, int depth, bool goo
     for (int i = 0; i < 3; i++) {
         Stack *p = ss - backs[i];
         if (!p->cont) continue;
-        gravity(&(*p->cont)[piece][to], sum, quiet_delta(confs[i], depth, good, scale), MAX_HISTORY);
+        int d = quiet_delta(confs[i], depth, good, scale);
+        if (d) gravity(&(*p->cont)[piece][to], sum, d, MAX_HISTORY);
     }
 }
 
@@ -412,14 +416,20 @@ static void update_cont(Stack *ss, int piece, int to, int depth, bool good) {
 static void update_quiet_scaled(ThreadData *t, Stack *ss, Move m, int depth, bool good, int scale) {
     const Board *b = &t->board;
     int from = move_from(m), to = move_to(m), piece = b->piece_on[from];
-    update_main(t, ss->threats, b->side, from, to, piece, quiet_delta(&H_MAIN, depth, good, scale));
-    if (ss->ply < LOW_PLY) {
-        int16_t *lp = &t->low_ply[ss->ply][from][to];
-        gravity(lp, *lp, quiet_delta(&H_MAIN, depth, good, scale) / 2, MAX_HISTORY);
+    int md = quiet_delta(&H_MAIN, depth, good, scale);
+    if (md) {
+        update_main(t, ss->threats, b->side, from, to, piece, md);
+        if (ss->ply < LOW_PLY && (md / 2)) {
+            int16_t *lp = &t->low_ply[ss->ply][from][to];
+            gravity(lp, *lp, md / 2, MAX_HISTORY);
+        }
     }
     update_cont_scaled(ss, piece, to, depth, good, scale);
-    int16_t *ph = &t->pawn_hist[pawn_index(b)][piece][to];
-    gravity(ph, *ph, quiet_delta(&H_PAWN, depth, good, scale), MAX_HISTORY);
+    int pd = quiet_delta(&H_PAWN, depth, good, scale);
+    if (pd) {
+        int16_t *ph = &t->pawn_hist[pawn_index(b)][piece][to];
+        gravity(ph, *ph, pd, MAX_HISTORY);
+    }
 }
 
 static void update_quiet_single(ThreadData *t, Stack *ss, Move m, int depth, bool good) {
@@ -478,11 +488,30 @@ static int correction(const ThreadData *t, const Stack *ss) {
     return (int)(adj * 12 / 0x40000);
 }
 
+/* Exact integer equivalent of (int)((1.0f + log2f(complexity + 1.0f) / 10.0f) * 8.0f). */
+static inline int complexity_factor(int complexity) {
+    if (complexity < 2)     return 8;
+    if (complexity < 5)     return 9;
+    if (complexity < 13)    return 10;
+    if (complexity < 31)    return 11;
+    if (complexity < 76)    return 12;
+    if (complexity < 181)   return 13;
+    if (complexity < 430)   return 14;
+    if (complexity < 1023)  return 15;
+    if (complexity < 2435)  return 16;
+    if (complexity < 5792)  return 17;
+    if (complexity < 13777) return 18;
+    if (complexity < 32767) return 19;
+    if (complexity < 77935) return 20;
+    return (int)((1.0f + log2f((float)complexity + 1.0f) / 10.0f) * 8.0f);
+}
+
 static void update_correction(ThreadData *t, const Stack *ss, int depth, int complexity, int diff) {
     const Board *b = &t->board;
     int us = b->side;
-    int factor = (int)((1.0f + log2f((float)complexity + 1.0f) / 10.0f) * 8.0f);
+    int factor = complexity_factor(complexity);
     int bonus = clampi(diff * depth * factor / 64, -CORR_MAX / 4, CORR_MAX / 4);
+    if (!bonus) return;
     int16_t *e;
 #define CORR_UPDATE(slot, key) do { e = (slot); int sb = bonus * corr_sign(key); gravity(e, *e, sb, CORR_MAX); } while (0)
     CORR_UPDATE(corr_slot(t->corr_pawn[queen_context(b)], b->pawn_key, us), b->pawn_key);
@@ -591,19 +620,40 @@ static void score_quiets(const ThreadData *t, const Stack *ss, MoveList *ml, int
     int us = b->side, them = us ^ 1;
     const PieceTo *c1 = (ss - 1)->cont, *c2 = (ss - 2)->cont;
     const PieceTo *ph = &t->pawn_hist[pawn_index(b)];
+    Bitboard occ = b->occ_all;
     Bitboard their_king = b->pieces[them][KING], their_queens = b->pieces[them][QUEEN];
     Bitboard their_rooks = b->pieces[them][ROOK];
     Bitboard their_minors = b->pieces[them][KNIGHT] | b->pieces[them][BISHOP];
     Bitboard their_pawns = b->pieces[them][PAWN], our_pawns = b->pieces[us][PAWN];
+    int eksq = lsb(their_king);
+    Bitboard check_sq[6];
+    check_sq[PAWN]   = pawn_attack_table[them][eksq];
+    check_sq[KNIGHT] = knight_attack_table[eksq];
+    check_sq[BISHOP] = bishop_attacks(eksq, occ);
+    check_sq[ROOK]   = rook_attacks(eksq, occ);
+    check_sq[QUEEN]  = check_sq[BISHOP] | check_sq[ROOK];
+    check_sq[KING]   = king_attack_table[eksq]; /* match pseudo-legal move_gives_check() */
+    Bitboard rq = b->pieces[us][ROOK] | b->pieces[us][QUEEN];
+    Bitboard bq = b->pieces[us][BISHOP] | b->pieces[us][QUEEN];
+    Bitboard snipers = (rook_empty_attacks[eksq] & rq) | (bishop_empty_attacks[eksq] & bq);
+    Bitboard dc = 0;
+    while (snipers) {
+        int sq = lsb_pop(&snipers);
+        Bitboard btw = between_table[eksq][sq] & occ;
+        if (btw && !(btw & (btw - 1))) dc |= btw;
+    }
     for (int i = start; i < ml->count; i++) {
         Move m = ml->moves[i];
-        int from = move_from(m), to = move_to(m), piece = b->piece_on[from], pt = piece % 6;
+        int from = move_from(m), to = move_to(m), piece = b->piece_on[from], pt = piece - us * 6;
         int s = main_history(t, ss, us, from, to, piece);
         if (ss->ply < LOW_PLY) s += t->low_ply[ss->ply][from][to];
         if (c1) s += (*c1)[piece][to];
         if (c2) s += (*c2)[piece][to];
         s += (*ph)[piece][to];
-        if (move_gives_check(b, m) && see_ge(b, m, -QUIET_CHECK_SEE)) s += 10000;
+        bool gives_check = (__builtin_expect(move_flags(m) == FLAG_NORMAL, 1) && !(dc & (1ULL << from)))
+            ? ((check_sq[pt] & (1ULL << to)) != 0)
+            : move_gives_check(b, m);
+        if (gives_check && see_ge(b, m, -QUIET_CHECK_SEE)) s += 10000;
         switch (pt) {
             case PAWN:
                 if (pawn_attack_table[them][to] & our_pawns) {   /* the pawn is defended there */
@@ -633,6 +683,61 @@ static void score_quiets(const ThreadData *t, const Stack *ss, MoveList *ml, int
     }
 }
 
+/* First index attaining the maximum score in [start, count). */
+static int picker_best_index_scalar(const int *s, int start, int count) {
+    int best = start;
+    for (int i = start + 1; i < count; i++)
+        if (s[i] > s[best]) best = i;
+    return best;
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx2")))
+static int picker_best_index_avx2(const int *s, int start, int count) {
+    if (count - start < 8) return picker_best_index_scalar(s, start, count);
+    __m256i mx = _mm256_loadu_si256((const void *)(s + start));
+    int i = start + 8;
+    for (; i + 7 < count; i += 8)
+        mx = _mm256_max_epi32(mx, _mm256_loadu_si256((const void *)(s + i)));
+    __m128i m128 = _mm_max_epi32(_mm256_castsi256_si128(mx), _mm256_extracti128_si256(mx, 1));
+    m128 = _mm_max_epi32(m128, _mm_shuffle_epi32(m128, 0x4E));
+    m128 = _mm_max_epi32(m128, _mm_shuffle_epi32(m128, 0xB1));
+    int best_val = _mm_cvtsi128_si32(m128);
+    for (int t = i; t < count; t++)
+        if (s[t] > best_val) best_val = s[t];
+    __m256i target = _mm256_set1_epi32(best_val);
+    for (int j = start; j + 7 < count; j += 8) {
+        int mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_loadu_si256((const void *)(s + j)), target)));
+        if (mask) return j + __builtin_ctz((unsigned)mask);
+    }
+    for (int j = i; j < count; j++)
+        if (s[j] == best_val) return j;
+    return start;
+}
+
+__attribute__((target("avx512f,avx2")))
+static int picker_best_index_avx512(const int *s, int start, int count) {
+    if (count - start < 16) return picker_best_index_avx2(s, start, count);
+    __m512i mx = _mm512_loadu_si512((const void *)(s + start));
+    int i = start + 16;
+    for (; i + 15 < count; i += 16)
+        mx = _mm512_max_epi32(mx, _mm512_loadu_si512((const void *)(s + i)));
+    int best_val = _mm512_reduce_max_epi32(mx);
+    for (int t = i; t < count; t++)
+        if (s[t] > best_val) best_val = s[t];
+    __m512i target = _mm512_set1_epi32(best_val);
+    for (int j = start; j + 15 < count; j += 16) {
+        __mmask16 mask = _mm512_cmpeq_epi32_mask(_mm512_loadu_si512((const void *)(s + j)), target);
+        if (mask) return j + __builtin_ctz((unsigned)mask);
+    }
+    for (int j = i; j < count; j++)
+        if (s[j] == best_val) return j;
+    return start;
+}
+#endif
+
+static int (*picker_best_index)(const int *, int, int) = picker_best_index_scalar;
+
 /* Best remaining move, demoting captures that fail the SEE threshold. */
 static int picker_see_threshold(const Picker *p, const ThreadData *t, const Stack *ss, Move m) {
     if (!p->history_see) return p->see_threshold;
@@ -646,9 +751,7 @@ static int picker_select(Picker *p, const ThreadData *t, const Stack *ss) {
     const Board *b = &t->board;
     MoveList *ml = &p->list;
     while (p->idx < ml->count) {
-        int best = p->idx;
-        for (int i = p->idx + 1; i < ml->count; i++)
-            if (ml->scores[i] > ml->scores[best]) best = i;
+        int best = (ml->count - p->idx <= 1) ? p->idx : picker_best_index(ml->scores, p->idx, ml->count);
         if (!p->in_check && ml->scores[best] >= MIN_WINNING &&
             !see_ge(b, ml->moves[best], picker_see_threshold(p, t, ss, ml->moves[best]))) {
             ml->scores[best] -= WINNING_BONUS;
@@ -747,6 +850,11 @@ static inline void do_move(ThreadData *t, Stack *ss, Move m, bool tactical) {
     tt_prefetch(board_hash_after(b, m));
     nnue_push_move(b, m);
     make_move(b, m);
+    int child_side = b->side;
+    __builtin_prefetch(&t->corr_pawn[queen_context(b)][b->pawn_key % CORR_SIZE][child_side], 0, 1);
+    __builtin_prefetch(&t->corr_minor[b->minor_key % CORR_SIZE][child_side], 0, 1);
+    __builtin_prefetch(&t->corr_nonpawn[0][b->nonpawn_key[0] % CORR_SIZE][child_side], 0, 1);
+    __builtin_prefetch(&t->corr_nonpawn[1][b->nonpawn_key[1] % CORR_SIZE][child_side], 0, 1);
     t->keys[t->key_root + ss->ply + 1] = b->hash;
     (ss + 1)->plies_from_null = ss->plies_from_null + 1;
     (ss + 1)->critical_ply = ss->critical_ply;
@@ -900,7 +1008,7 @@ static bool hanging_material(const Board *b, const Stack *ss) {
 }
 
 static int estimated_gain(const Board *b, Move m) {
-    int v = (b->occ_all & (1ULL << move_to(m))) ? see_values[b->piece_on[move_to(m)] % 6] : 0;
+    int v = (b->occ_all & (1ULL << move_to(m))) ? see_values[b->piece_on[move_to(m)] - (b->side ^ 1) * 6] : 0;
     if (move_is_promo(m)) {
         static const int promo_piece[] = {KNIGHT, BISHOP, ROOK, QUEEN};
         v += see_values[promo_piece[move_promo(m)]] - see_values[PAWN];
@@ -960,7 +1068,7 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
              (hit.bound == BOUND_LOWER && hit.score <= alpha)))
             tt_decay_depth(b->hash, hit.depth, hit.bound);
     }
-    compute_threats(b, ss);
+    bool threats_ready = false;
     if (excluded == NO_MOVE) ss->ttpv = pv_node || (tt_hit && hit.pv);
 
     /* Tablebases. */
@@ -1041,10 +1149,20 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
         }
 
         /* Reverse futility pruning. */
-        int rfp = RFP_MARGIN * depth - (improving && !hanging_material(b, ss)) * RFP_IMPROVING + abs(corr) / 2;
         if (!ss->ttpv && depth < 9 && beta > -TB_WIN_BOUND && eval < TB_WIN_BOUND && eval >= beta &&
-            (tt_move == NO_MOVE || tt_capture) && eval - rfp >= beta)
-            return beta + (eval - beta) / 3;
+            (tt_move == NO_MOVE || tt_capture)) {
+            int base_rfp = RFP_MARGIN * depth + abs(corr) / 2;
+            int rfp = base_rfp;
+            if (improving && eval - base_rfp < beta && eval - (base_rfp - RFP_IMPROVING) >= beta) {
+                compute_threats(b, ss);
+                threats_ready = true;
+                if (!hanging_material(b, ss)) rfp -= RFP_IMPROVING;
+            } else if (improving && eval - (base_rfp - RFP_IMPROVING) >= beta) {
+                rfp -= RFP_IMPROVING;
+            }
+            if (eval - rfp >= beta)
+                return beta + (eval - beta) / 3;
+        }
 
         /* Null-move pruning. */
         if (cut_node && (ss - 1)->move != NO_MOVE && depth > 2 &&
@@ -1075,6 +1193,7 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
             }
         }
     }
+    if (!threats_ready) compute_threats(b, ss);
 
     /* Internal iterative reduction. */
     if (excluded == NO_MOVE) {
@@ -1319,11 +1438,11 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
         ss->ttpv |= (ss - 1)->ttpv;
 
     if (excluded == NO_MOVE && !(root && t->root_skip_count > 0)) {
-        if (raw != SCORE_NONE) {
+        if (raw != SCORE_NONE && !in_check && !is_decisive(best_score) &&
+            !(best_move != NO_MOVE && move_is_noisy(b, best_move) && see_ge(b, best_move, 0))) {
             int fresh = adjust_eval(t, raw, correction(t, ss));
-            if (!in_check && !is_decisive(best_score) &&
-                !(best_move != NO_MOVE && move_is_noisy(b, best_move) && see_ge(b, best_move, 0)) &&
-                !(bound == BOUND_LOWER && best_score <= fresh) && !(bound == BOUND_UPPER && best_score >= fresh))
+            if (!(bound == BOUND_LOWER && best_score <= fresh) &&
+                !(bound == BOUND_UPPER && best_score >= fresh))
                 update_correction(t, ss, depth, complexity, best_score - fresh);
         }
         tt_store(b->hash, ply, best_move, best_score, raw, bound, depth, ss->ttpv);
@@ -1792,4 +1911,10 @@ void search_init(void) {
             s ^= s << 13; s ^= s >> 7; s ^= s << 17;
             cont_keys[p][sq] = s;
         }
+#if defined(__x86_64__) || defined(__i386__)
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2"))
+        picker_best_index = picker_best_index_avx512;
+    else if (__builtin_cpu_supports("avx2"))
+        picker_best_index = picker_best_index_avx2;
+#endif
 }

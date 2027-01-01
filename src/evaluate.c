@@ -541,18 +541,3 @@ int evaluate(Board *b) {
 
     return (b->side == WHITE) ? score : -score;
 }
-
-bool is_insufficient_material(const Board *b) {
-    if (b->occ_all == (b->pieces[WHITE][KING] | b->pieces[BLACK][KING])) return true;
-    if (popcount(b->occ_all) == 3 &&
-        (b->pieces[WHITE][BISHOP] || b->pieces[BLACK][BISHOP] ||
-         b->pieces[WHITE][KNIGHT] || b->pieces[BLACK][KNIGHT])) return true;
-    if (popcount(b->occ_all) == 4 &&
-        popcount(b->pieces[WHITE][BISHOP]) == 1 &&
-        popcount(b->pieces[BLACK][BISHOP]) == 1) {
-        int wsq = lsb(b->pieces[WHITE][BISHOP]);
-        int bsq = lsb(b->pieces[BLACK][BISHOP]);
-        if (((rank_of(wsq) + file_of(wsq)) & 1) == ((rank_of(bsq) + file_of(bsq)) & 1)) return true;
-    }
-    return false;
-}
