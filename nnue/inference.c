@@ -289,8 +289,8 @@ static inline void prefetch_aw_init(const uint8_t *q) {
         __builtin_prefetch(q + 128, 0, 3);
         __builtin_prefetch(q + 192, 0, 3);
     } else {
-        __builtin_prefetch(q, 0, 1);
-        __builtin_prefetch(q + 64, 0, 1);
+        __builtin_prefetch(q, 0, 3);
+        __builtin_prefetch(q + 64, 0, 3);
     }
 }
 
@@ -301,8 +301,8 @@ static inline void prefetch_pw_init(const int16_t *q) {
         __builtin_prefetch(q + 64, 0, 3);
         __builtin_prefetch(q + 96, 0, 3);
     } else {
-        __builtin_prefetch(q, 0, 1);
-        __builtin_prefetch(q + 32, 0, 1);
+        __builtin_prefetch(q, 0, 3);
+        __builtin_prefetch(q + 32, 0, 3);
     }
 }
 
@@ -664,10 +664,10 @@ static void aux_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
         if (tile < WIDTH - 128) {
             for (int p = 0; p < n_ss; p++, rp += 2) {
                 const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
-                __builtin_prefetch(r0 + 128, 0, 1);
-                __builtin_prefetch(r0 + 192, 0, 1);
-                __builtin_prefetch(r1 + 128, 0, 1);
-                __builtin_prefetch(r1 + 192, 0, 1);
+                __builtin_prefetch(r0 + 128, 0, 3);
+                __builtin_prefetch(r0 + 192, 0, 3);
+                __builtin_prefetch(r1 + 128, 0, 3);
+                __builtin_prefetch(r1 + 192, 0, 3);
                 for (int k = 0; k < 4; k++) {
                     __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
                     __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
@@ -679,10 +679,10 @@ static void aux_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
             if (has_sa) {
                 const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
                 rp += 2;
-                __builtin_prefetch(r0 + 128, 0, 1);
-                __builtin_prefetch(r0 + 192, 0, 1);
-                __builtin_prefetch(r1 + 128, 0, 1);
-                __builtin_prefetch(r1 + 192, 0, 1);
+                __builtin_prefetch(r0 + 128, 0, 3);
+                __builtin_prefetch(r0 + 192, 0, 3);
+                __builtin_prefetch(r1 + 128, 0, 3);
+                __builtin_prefetch(r1 + 192, 0, 3);
                 for (int k = 0; k < 4; k++) {
                     __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
                     __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
@@ -693,10 +693,10 @@ static void aux_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
             }
             for (int p = 0; p < n_aa; p++, rp += 2) {
                 const uint8_t *r0 = rp[0] + tile, *r1 = rp[1] + tile;
-                __builtin_prefetch(r0 + 128, 0, 1);
-                __builtin_prefetch(r0 + 192, 0, 1);
-                __builtin_prefetch(r1 + 128, 0, 1);
-                __builtin_prefetch(r1 + 192, 0, 1);
+                __builtin_prefetch(r0 + 128, 0, 3);
+                __builtin_prefetch(r0 + 192, 0, 3);
+                __builtin_prefetch(r1 + 128, 0, 3);
+                __builtin_prefetch(r1 + 192, 0, 3);
                 for (int k = 0; k < 4; k++) {
                     __m256i w0 = _mm256_load_si256((const void *)(r0 + k * 32));
                     __m256i w1 = _mm256_load_si256((const void *)(r1 + k * 32));
@@ -1143,7 +1143,7 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
 static inline int frame_reuse_cost(const Frame *cand, uint64_t ch,
                                    uint8_t v0, uint8_t v1, uint8_t b0, uint8_t b1) {
     return __builtin_popcountll(ch) + (cand->view[0] != v0) * 16 + (cand->view[1] != v1) * 16 +
-           (cand->bucket[0] != b0) * 4 + (cand->bucket[1] != b1) * 4;
+           (cand->bucket[0] != b0) * 8 + (cand->bucket[1] != b1) * 8;
 }
 
 static Frame *sync_frame(const Board *b, Frame *scratch, bool fresh) {
@@ -1168,13 +1168,16 @@ static Frame *sync_frame(const Board *b, Frame *scratch, bool fresh) {
         }
     }
     if (best_sc > 2) {
-        if (f->valid) {
-            uint64_t ch = square_diff(f->squares, b->piece_on);
-            int sc = frame_reuse_cost(f, ch, v0, v1, b0, b1);
-            if (sc < best_sc) { best_sc = sc; best_ch = ch; old = f; }
+        int lo = idx > 2 ? idx - 2 : 0;
+        int hi = idx + 2 < FRAMES ? idx + 2 : FRAMES - 1;
+        for (int i = lo; i <= hi; i++) {
+            if (&frames[i] == old || !frames[i].valid) continue;
+            uint64_t ch = square_diff(frames[i].squares, b->piece_on);
+            int sc = frame_reuse_cost(&frames[i], ch, v0, v1, b0, b1);
+            if (sc < best_sc) { best_sc = sc; best_ch = ch; old = &frames[i]; }
         }
-        if (last_frame_idx >= 0 && last_frame_idx != idx && &frames[last_frame_idx] != old &&
-            frames[last_frame_idx].valid) {
+        if (last_frame_idx >= 0 && (last_frame_idx < lo || last_frame_idx > hi) &&
+            &frames[last_frame_idx] != old && frames[last_frame_idx].valid) {
             const Frame *lf = &frames[last_frame_idx];
             uint64_t ch = square_diff(lf->squares, b->piece_on);
             int sc = frame_reuse_cost(lf, ch, v0, v1, b0, b1);
