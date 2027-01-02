@@ -79,7 +79,7 @@ typedef struct {
     uint8_t squares[64], view[2], bucket[2];
     int output[2];
     uint8_t output_mask;
-    bool ready;
+    bool ready, valid;
 } Frame;
 
 /* Last piece-square accumulator seen per perspective, bucket and mirror. */
@@ -92,6 +92,7 @@ static _Thread_local Frame frames[FRAMES];
 static _Thread_local CacheEntry bucket_cache[2][32];
 static _Thread_local int base_ply;
 static _Thread_local int frame_source[FRAMES];
+static _Thread_local int last_frame_idx = -1;
 static _Thread_local uint64_t cache_generation;
 static Bitboard pair_files[64];
 
@@ -971,7 +972,24 @@ static void threats_scratch_both(Frame *f, const int16_t *base0, const int16_t *
     aux_rows(f->acc[1], base1, &ops1);
 }
 
-static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cache) {
+static void build_frame_ex(Frame *f, const Board *b, const Frame *old,
+                           uint64_t pre_changed, bool have_changed, bool use_cache) {
+    Frame old_meta;
+    const Frame *old_ref = old;
+    uint64_t changed = pre_changed;
+    if (old) {
+        if (!have_changed) changed = square_diff(old->squares, b->piece_on);
+        if (old == f) {
+            /* Snapshot only board metadata (not acc); row kernels update f->acc in place. */
+            old_meta.occ = f->occ; old_meta.men = f->men; old_meta.pawns = f->pawns;
+            old_meta.wpawns = f->wpawns; old_meta.bpawns = f->bpawns; old_meta.knights = f->knights;
+            old_meta.diag = f->diag; old_meta.orth = f->orth;
+            memcpy(old_meta.squares, f->squares, 64);
+            old_meta.view[0] = f->view[0]; old_meta.view[1] = f->view[1];
+            old_meta.bucket[0] = f->bucket[0]; old_meta.bucket[1] = f->bucket[1];
+            old_ref = &old_meta;
+        }
+    }
     memcpy(f->squares, b->piece_on, 64);
     f->occ = b->occ_all;
     f->men = b->occ_all & ~(b->pieces[0][KING] | b->pieces[1][KING]);
@@ -988,12 +1006,10 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
         f->bucket[p] = geometry[(king >> 3) * 4 + ((king ^ mirror) & 7)];
     }
 
-    uint64_t changed = 0;
     bool use_scratch = !old;
     if (old) {
-        changed = square_diff(old->squares, b->piece_on);
-        if (__builtin_popcountll(changed) >= 8 ||
-            (old->view[0] != f->view[0] && old->view[1] != f->view[1]))
+        if (__builtin_popcountll(changed) >= 12 ||
+            (old_ref->view[0] != f->view[0] && old_ref->view[1] != f->view[1]))
             use_scratch = true;
     }
 
@@ -1009,30 +1025,31 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
         }
         threats_scratch_both(f, base[0], base[1]);
         f->ready = true;
+        f->valid = true;
         f->output_mask = 0;
         return;
     }
 
     Bitboard affected_lk = 0, affected_d = 0, affected_o = 0, cap_sq_bb = 0;
-    Bitboard occ_changed = old->occ ^ f->occ;
+    Bitboard occ_changed = old_ref->occ ^ f->occ;
     Bitboard cap_changed = changed & ~occ_changed;
     bool single_cap = cap_changed && !(cap_changed & (cap_changed - 1));
     Bitboard cap_d = 0, cap_o = 0;
     for (Bitboard c = changed; c; c &= c - 1) {
         int sq = __builtin_ctzll(c);
-        affected_lk |= (knight_attack_table[sq] & old->knights)
-                     | (pawn_attack_table[1][sq] & old->wpawns)
-                     | (pawn_attack_table[0][sq] & old->bpawns);
+        affected_lk |= (knight_attack_table[sq] & old_ref->knights)
+                     | (pawn_attack_table[1][sq] & old_ref->wpawns)
+                     | (pawn_attack_table[0][sq] & old_ref->bpawns);
         if (occ_changed & (1ULL << sq)) {
-            if (bishop_empty_attacks[sq] & old->diag)
-                affected_d |= bishop_attacks(sq, old->occ) & old->diag;
-            if (rook_empty_attacks[sq] & old->orth)
-                affected_o |= rook_attacks(sq, old->occ) & old->orth;
+            if (bishop_empty_attacks[sq] & old_ref->diag)
+                affected_d |= bishop_attacks(sq, old_ref->occ) & old_ref->diag;
+            if (rook_empty_attacks[sq] & old_ref->orth)
+                affected_o |= rook_attacks(sq, old_ref->occ) & old_ref->orth;
         } else {
-            if (bishop_empty_attacks[sq] & old->diag)
-                cap_d |= bishop_attacks(sq, old->occ) & old->diag;
-            if (rook_empty_attacks[sq] & old->orth)
-                cap_o |= rook_attacks(sq, old->occ) & old->orth;
+            if (bishop_empty_attacks[sq] & old_ref->diag)
+                cap_d |= bishop_attacks(sq, old_ref->occ) & old_ref->diag;
+            if (rook_empty_attacks[sq] & old_ref->orth)
+                cap_o |= rook_attacks(sq, old_ref->occ) & old_ref->orth;
         }
     }
     if (single_cap) {
@@ -1056,11 +1073,11 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
     /* Piece-square part merged into the single accumulator per perspective. */
     const int16_t *thr_src[2];
     for (int p = 0; p < 2; p++) {
-        if (old->view[p] == f->view[p] && old->bucket[p] == f->bucket[p]) {
+        if (old_ref->view[p] == f->view[p] && old_ref->bucket[p] == f->bucket[p]) {
             uint32_t add[64], sub[64];
             int na = 0, ns = 0;
             for (uint64_t left = changed; left; left &= left - 1) {
-                int sq = __builtin_ctzll(left), before = old->squares[sq], after = b->piece_on[sq];
+                int sq = __builtin_ctzll(left), before = old_ref->squares[sq], after = b->piece_on[sq];
                 if (before != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], before, sq, p); sub[ns++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
                 if (after != EMPTY_SQUARE) { uint32_t id = psqt_index(f->bucket[p], f->view[p], after, sq, p); add[na++] = id; prefetch_pw_init(pw + (size_t)id * WIDTH); }
             }
@@ -1071,9 +1088,9 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
             } else {
                 thr_src[p] = old->acc[p];
             }
-        } else if (old->view[p] == f->view[p] && use_cache) {
+        } else if (old_ref->view[p] == f->view[p] && use_cache) {
             /* Same mirror, new king bucket: apply (new_psqt - old_psqt) from bucket caches. */
-            CacheEntry *e_old = psqt_cache_sync(old->squares, p, old->bucket[p], old->view[p]);
+            CacheEntry *e_old = psqt_cache_sync(old_ref->squares, p, old_ref->bucket[p], old_ref->view[p]);
             CacheEntry *e_new = psqt_cache_sync(f->squares, p, f->bucket[p], f->view[p]);
             acc_diff_merge(f->acc[p], old->acc[p], e_new->acc, e_old->acc);
             thr_src[p] = f->acc[p];
@@ -1086,27 +1103,27 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
     }
 
     /* Threat part: share bitboard scanning and 4-row orbit lookups across both perspectives. */
-    if (old->view[0] == f->view[0] && old->view[1] == f->view[1]) {
+    if (old_ref->view[0] == f->view[0] && old_ref->view[1] == f->view[1]) {
         uint32_t add0[CAP + 1], sub0[CAP + 1], add1[CAP + 1], sub1[CAP + 1];
         int na0 = 0, ns0 = 0, na1 = 0, ns1 = 0;
         uint32_t flip_xor = ((f->view[0] ^ f->view[1]) & 4u) ? 3u : 1u;
-        edge_deltas_both(f, old, changed, affected_lk, affected_d, affected_o, cap_sq_bb, flip_xor,
+        edge_deltas_both(f, old_ref, changed, affected_lk, affected_d, affected_o, cap_sq_bb, flip_xor,
                          add0, &na0, add1, &na1, sub0, &ns0, sub1, &ns1);
         pawn_pairs_both(f, changed, flip_xor, add0, &na0, add1, &na1);
-        pawn_pairs_both(old, changed, flip_xor, sub0, &ns0, sub1, &ns1);
+        pawn_pairs_both(old_ref, changed, flip_xor, sub0, &ns0, sub1, &ns1);
         RowOps ops0 = {add0, sub0, na0, ns0};
         RowOps ops1 = {add1, sub1, na1, ns1};
         aux_rows(f->acc[0], thr_src[0], &ops0);
         aux_rows(f->acc[1], thr_src[1], &ops1);
     } else {
         for (int p = 0; p < 2; p++) {
-            if (old->view[p] == f->view[p]) {
+            if (old_ref->view[p] == f->view[p]) {
                 uint32_t add[CAP], sub[CAP];
                 int na = 0, ns = 0;
-                edge_deltas_one(f, old, changed, affected_lk, affected_d, affected_o, cap_sq_bb,
+                edge_deltas_one(f, old_ref, changed, affected_lk, affected_d, affected_o, cap_sq_bb,
                                 f->view[p], add, &na, sub, &ns);
                 na = pawn_pairs(f, changed, f->view[p], add, na);
-                ns = pawn_pairs(old, changed, f->view[p], sub, ns);
+                ns = pawn_pairs(old_ref, changed, f->view[p], sub, ns);
                 RowOps ops = {add, sub, na, ns};
                 aux_rows(f->acc[p], thr_src[p], &ops);
             } else {
@@ -1115,18 +1132,65 @@ static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cac
         }
     }
     f->ready = true;
+    f->valid = true;
     f->output_mask = 0;
+}
+
+static void build_frame(Frame *f, const Board *b, const Frame *old, bool use_cache) {
+    build_frame_ex(f, b, old, 0, false, use_cache);
+}
+
+static inline int frame_reuse_cost(const Frame *cand, uint64_t ch,
+                                   uint8_t v0, uint8_t v1, uint8_t b0, uint8_t b1) {
+    return __builtin_popcountll(ch) + (cand->view[0] != v0) * 16 + (cand->view[1] != v1) * 16 +
+           (cand->bucket[0] != b0) * 4 + (cand->bucket[1] != b1) * 4;
 }
 
 static Frame *sync_frame(const Board *b, Frame *scratch, bool fresh) {
     int idx = b->ply - base_ply;
-    if (fresh || idx < 0 || idx >= FRAMES) { build_frame(scratch, b, NULL, false); return scratch; }
+    if (fresh || idx < 0 || idx >= FRAMES) { build_frame_ex(scratch, b, NULL, 0, false, false); return scratch; }
     idx = frame_source[idx];
     Frame *f = &frames[idx];
     if (f->ready) return f;
+    int k0 = lsb(b->pieces[0][KING]), m0 = (k0 & 7) >= 4 ? 7 : 0;
+    uint8_t v0 = (uint8_t)m0, b0 = geometry[(k0 >> 3) * 4 + ((k0 ^ m0) & 7)];
+    int k1 = lsb(b->pieces[1][KING]) ^ 56, m1 = (k1 & 7) >= 4 ? 7 : 0;
+    uint8_t v1 = (uint8_t)(56 ^ m1), b1 = geometry[(k1 >> 3) * 4 + ((k1 ^ m1) & 7)];
     const Frame *old = NULL;
-    for (int i = idx - 1; i >= 0; i--) if (frames[i].ready) { old = &frames[i]; break; }
-    build_frame(f, b, old, true);
+    uint64_t best_ch = 0;
+    int best_sc = 1000000;
+    for (int i = idx - 1; i >= 0; i--) {
+        if (frames[i].ready) {
+            old = &frames[i];
+            best_ch = square_diff(old->squares, b->piece_on);
+            best_sc = frame_reuse_cost(old, best_ch, v0, v1, b0, b1);
+            break;
+        }
+    }
+    if (best_sc > 2) {
+        if (f->valid) {
+            uint64_t ch = square_diff(f->squares, b->piece_on);
+            int sc = frame_reuse_cost(f, ch, v0, v1, b0, b1);
+            if (sc < best_sc) { best_sc = sc; best_ch = ch; old = f; }
+        }
+        if (last_frame_idx >= 0 && last_frame_idx != idx && &frames[last_frame_idx] != old &&
+            frames[last_frame_idx].valid) {
+            const Frame *lf = &frames[last_frame_idx];
+            uint64_t ch = square_diff(lf->squares, b->piece_on);
+            int sc = frame_reuse_cost(lf, ch, v0, v1, b0, b1);
+            if (sc < best_sc) { best_sc = sc; best_ch = ch; old = lf; }
+        }
+    }
+    if (old && best_ch == 0) {
+        if (old != f) *f = *old;
+        f->ready = true;
+        f->valid = true;
+        f->output_mask = 0;
+        last_frame_idx = idx;
+        return f;
+    }
+    build_frame_ex(f, b, old, best_ch, old != NULL, true);
+    last_frame_idx = idx;
     return f;
 }
 
@@ -1803,7 +1867,8 @@ bool net_load(const unsigned char *bytes, size_t count) {
         if (__builtin_cpu_supports("avx512vnni")) { forward = forward_vnni; net_tier = "avx512-vnni"; }
     }
     network_generation++;
-    for (int i = 0; i < FRAMES; i++) { frames[i].ready = false; frame_source[i] = i; }
+    for (int i = 0; i < FRAMES; i++) { frames[i].ready = false; frames[i].valid = false; frame_source[i] = i; }
+    last_frame_idx = -1;
     return true;
 }
 
@@ -1817,9 +1882,12 @@ void net_prepare(const Board *b) {
                 memcpy(bucket_cache[p][e].acc, bias, sizeof bucket_cache[p][e].acc);
                 memset(bucket_cache[p][e].squares, EMPTY_SQUARE, 64);
             }
+        for (int i = 0; i < FRAMES; i++) frames[i].valid = false;
+        last_frame_idx = -1;
         cache_generation = network_generation;
     }
-    build_frame(&frames[0], b, NULL, true);
+    build_frame_ex(&frames[0], b, NULL, 0, false, true);
+    last_frame_idx = 0;
 }
 
 void net_push(const Board *b) {
