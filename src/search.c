@@ -1518,7 +1518,7 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
                 alpha_raises++;
                 if (pv_node) update_pv(t, ply, m);
             }
-            if (alpha >= beta) { ss->cutoffs++; break; }
+            if (alpha >= beta) { if (ss->cutoffs < 255) ss->cutoffs++; break; }
         }
     }
 
