@@ -41,7 +41,14 @@ bool see_ge(const Board *b, Move m, int threshold) {
     Bitboard occ = (b->occ_all ^ (1ULL << from)) | (1ULL << to);
     if (move_is_ep(m)) occ ^= 1ULL << ((b->side == WHITE) ? to - 8 : to + 8);
 
-    Bitboard attackers = all_attackers_to(b, to, occ) & occ;
+    Bitboard r_mask  = rook_empty_attacks[to] & rooks;
+    Bitboard b_mask  = bishop_empty_attacks[to] & bishops;
+    Bitboard attackers = ((pawn_attack_table[BLACK][to] & b->pieces[WHITE][PAWN]) |
+                          (pawn_attack_table[WHITE][to] & b->pieces[BLACK][PAWN]) |
+                          (knight_attack_table[to] & (b->pieces[WHITE][KNIGHT] | b->pieces[BLACK][KNIGHT])) |
+                          (king_attack_table[to]   & (b->pieces[WHITE][KING]   | b->pieces[BLACK][KING])) |
+                          (r_mask ? (rook_attacks(to, occ) & r_mask) : 0) |
+                          (b_mask ? (bishop_attacks(to, occ) & b_mask) : 0)) & occ;
     int kings[2] = {0, 0};
     Bitboard pinners[2] = {0, 0};
     bool pinners_ready[2] = {false, false};
@@ -78,10 +85,10 @@ bool see_ge(const Board *b, Move m, int threshold) {
         else if ((pick = mine & b->pieces[side][QUEEN]))  next = QUEEN;
         else { pick = mine & b->pieces[side][KING]; next = KING; }
         occ ^= pick & -pick;
-        if (next == PAWN || next == BISHOP || next == QUEEN)
-            attackers |= bishop_attacks(to, occ) & bishops;
-        if (next == ROOK || next == QUEEN)
-            attackers |= rook_attacks(to, occ) & rooks;
+        if (b_mask && (next == PAWN || next == BISHOP || next == QUEEN))
+            attackers |= bishop_attacks(to, occ) & b_mask;
+        if (r_mask && (next == ROOK || next == QUEEN))
+            attackers |= rook_attacks(to, occ) & r_mask;
         attackers &= occ;
         side ^= 1;
         balance = -balance - 1 - see_values[next];

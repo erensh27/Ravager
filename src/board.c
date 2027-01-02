@@ -57,33 +57,45 @@ static inline void toggle_keys(Board *b, int color, int piece, int sq) {
     toggle_keys_val(b, color, piece, zobrist_piece[color][piece][sq]);
 }
 
-static inline void put_piece(Board *b, int color, int piece, int sq) {
+static inline void put_piece_nokey(Board *b, int color, int piece, int sq) {
     Bitboard bit = 1ULL << sq;
-    toggle_keys(b, color, piece, sq);
     b->pieces[color][piece] |= bit;
     b->occupancy[color]     |= bit;
     b->occ_all              |= bit;
     b->piece_on[sq] = (uint8_t)(color * 6 + piece);
 }
 
-static inline void remove_piece(Board *b, int color, int piece, int sq) {
+static inline void remove_piece_nokey(Board *b, int color, int piece, int sq) {
     Bitboard bit = 1ULL << sq;
-    toggle_keys(b, color, piece, sq);
     b->pieces[color][piece] &= ~bit;
     b->occupancy[color]     &= ~bit;
     b->occ_all              &= ~bit;
     b->piece_on[sq] = EMPTY_SQUARE;
 }
 
-static inline uint64_t move_piece_bb(Board *b, int color, int piece, int from, int to) {
+static inline void move_piece_bb_nokey(Board *b, int color, int piece, int from, int to) {
     Bitboard bits = (1ULL << from) | (1ULL << to);
-    uint64_t k = zobrist_piece[color][piece][from] ^ zobrist_piece[color][piece][to];
-    toggle_keys_val(b, color, piece, k);
     b->pieces[color][piece] ^= bits;
     b->occupancy[color]     ^= bits;
     b->occ_all              ^= bits;
     b->piece_on[from] = EMPTY_SQUARE;
     b->piece_on[to]   = (uint8_t)(color * 6 + piece);
+}
+
+static inline void put_piece(Board *b, int color, int piece, int sq) {
+    toggle_keys(b, color, piece, sq);
+    put_piece_nokey(b, color, piece, sq);
+}
+
+static inline void remove_piece(Board *b, int color, int piece, int sq) {
+    toggle_keys(b, color, piece, sq);
+    remove_piece_nokey(b, color, piece, sq);
+}
+
+static inline uint64_t move_piece_bb(Board *b, int color, int piece, int from, int to) {
+    uint64_t k = zobrist_piece[color][piece][from] ^ zobrist_piece[color][piece][to];
+    toggle_keys_val(b, color, piece, k);
+    move_piece_bb_nokey(b, color, piece, from, to);
     return k;
 }
 
@@ -268,14 +280,18 @@ bool is_in_check(const Board *b, int side) {
 }
 
 Bitboard all_attackers_to(const Board *b, int sq, Bitboard occ) {
+    Bitboard rq = b->pieces[WHITE][ROOK]   | b->pieces[BLACK][ROOK]   |
+                  b->pieces[WHITE][QUEEN]  | b->pieces[BLACK][QUEEN];
+    Bitboard bq = b->pieces[WHITE][BISHOP] | b->pieces[BLACK][BISHOP] |
+                  b->pieces[WHITE][QUEEN]  | b->pieces[BLACK][QUEEN];
+    Bitboard rm = rook_empty_attacks[sq] & rq;
+    Bitboard bm = bishop_empty_attacks[sq] & bq;
     return (pawn_attack_table[BLACK][sq] & b->pieces[WHITE][PAWN]) |
            (pawn_attack_table[WHITE][sq] & b->pieces[BLACK][PAWN]) |
            (knight_attack_table[sq] & (b->pieces[WHITE][KNIGHT] | b->pieces[BLACK][KNIGHT])) |
            (king_attack_table[sq]   & (b->pieces[WHITE][KING]   | b->pieces[BLACK][KING]))   |
-           (rook_attacks(sq, occ)   & (b->pieces[WHITE][ROOK]   | b->pieces[BLACK][ROOK]   |
-                                       b->pieces[WHITE][QUEEN]  | b->pieces[BLACK][QUEEN])) |
-           (bishop_attacks(sq, occ) & (b->pieces[WHITE][BISHOP] | b->pieces[BLACK][BISHOP] |
-                                       b->pieces[WHITE][QUEEN]  | b->pieces[BLACK][QUEEN]));
+           (rm ? (rook_attacks(sq, occ) & rm) : 0) |
+           (bm ? (bishop_attacks(sq, occ) & bm) : 0);
 }
 
 static inline void board_update_pinned_only(Board *b) {
@@ -328,13 +344,19 @@ static void castle_relocate(Board *b, int side, int from, int to, bool undo) {
     int rook_from = b->castle_rook[i], rook_to = 8 * rank_of(to) + (file_of(to) == 6 ? 5 : 3);
     int k0 = undo ? to : from, k1 = undo ? from : to;
     int r0 = undo ? rook_to : rook_from, r1 = undo ? rook_from : rook_to;
-    remove_piece(b, side, KING, k0);
-    remove_piece(b, side, ROOK, r0);
-    put_piece(b, side, KING, k1);
-    put_piece(b, side, ROOK, r1);
-    if (!undo)
+    if (undo) {
+        remove_piece_nokey(b, side, KING, k0);
+        remove_piece_nokey(b, side, ROOK, r0);
+        put_piece_nokey(b, side, KING, k1);
+        put_piece_nokey(b, side, ROOK, r1);
+    } else {
+        remove_piece(b, side, KING, k0);
+        remove_piece(b, side, ROOK, r0);
+        put_piece(b, side, KING, k1);
+        put_piece(b, side, ROOK, r1);
         b->hash ^= zobrist_piece[side][KING][from] ^ zobrist_piece[side][KING][to] ^
                    zobrist_piece[side][ROOK][rook_from] ^ zobrist_piece[side][ROOK][rook_to];
+    }
 }
 
 void make_move(Board *b, Move m) {
@@ -344,6 +366,10 @@ void make_move(Board *b, Move m) {
     UndoInfo *u = &b->undo_stack[b->ply];
     u->move = m;
     u->zobrist_key = b->hash;
+    u->pawn_key = b->pawn_key;
+    u->nonpawn_key[0] = b->nonpawn_key[0];
+    u->nonpawn_key[1] = b->nonpawn_key[1];
+    u->minor_key = b->minor_key;
     u->checkers = b->checkers;
     u->pinned = b->pinned;
     u->castling_rights = b->castling_rights;
@@ -387,10 +413,13 @@ void make_move(Board *b, Move m) {
     }
 
     uint8_t old_cr = b->castling_rights;
-    b->castling_rights &= b->castle_mask[from];
-    b->castling_rights &= b->castle_mask[to];
-    if (old_cr != b->castling_rights)
-        b->hash ^= castle_key(b,old_cr) ^ castle_key(b,b->castling_rights);
+    if (old_cr) {
+        uint8_t cr = old_cr & b->castle_mask[from] & b->castle_mask[to];
+        if (cr != old_cr) {
+            b->castling_rights = cr;
+            b->hash ^= castle_key(b, old_cr) ^ castle_key(b, cr);
+        }
+    }
 
     /* Only set ep square if an enemy pawn could actually capture there
      * (keeps hash keys cleaner — conditional ep) */
@@ -422,6 +451,10 @@ void unmake_move(Board *b, Move m) {
 
     UndoInfo *u = &b->undo_stack[b->ply];
     b->hash = u->zobrist_key;
+    b->pawn_key = u->pawn_key;
+    b->nonpawn_key[0] = u->nonpawn_key[0];
+    b->nonpawn_key[1] = u->nonpawn_key[1];
+    b->minor_key = u->minor_key;
     b->checkers = u->checkers;
     b->pinned = u->pinned;
     b->castling_rights = u->castling_rights;
@@ -433,17 +466,20 @@ void unmake_move(Board *b, Move m) {
     int piece = placed;
     if (flags == FLAG_PROMO) piece = PAWN;
 
-    if (flags == FLAG_CASTLE) castle_relocate(b,side,from,to,true);
-    else if (flags != FLAG_PROMO) {
-        (void)move_piece_bb(b, side, piece, to, from);
+    if (__builtin_expect(flags == FLAG_NORMAL, 1)) {
+        move_piece_bb_nokey(b, side, piece, to, from);
+    } else if (flags == FLAG_CASTLE) {
+        castle_relocate(b, side, from, to, true);
+    } else if (flags != FLAG_PROMO) {
+        move_piece_bb_nokey(b, side, piece, to, from);
     } else {
-        remove_piece(b, side, placed, to);
-        put_piece(b, side, piece, from);
+        remove_piece_nokey(b, side, placed, to);
+        put_piece_nokey(b, side, piece, from);
     }
 
     if (u->captured_piece != NO_PIECE) {
         int cap_sq = (flags == FLAG_EP) ? ((side == WHITE) ? to - 8 : to + 8) : to;
-        put_piece(b, opp, u->captured_piece, cap_sq);
+        put_piece_nokey(b, opp, u->captured_piece, cap_sq);
     }
 }
 

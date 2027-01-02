@@ -134,6 +134,9 @@ static inline Score score_sub(Score a, Score b) { return S(a.mg-b.mg, a.eg-b.eg)
 /* Board state for make/unmake */
 typedef struct {
     uint64_t zobrist_key;
+    uint64_t pawn_key;
+    uint64_t nonpawn_key[2];
+    uint64_t minor_key;
     Bitboard checkers, pinned;
     uint8_t  castling_rights;
     uint8_t  ep_square;
