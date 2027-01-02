@@ -34,8 +34,8 @@ ifeq ($(IS_CLANG),1)
 override CFLAGS  += -flto
 override LDFLAGS += -flto
 else
-override CFLAGS  += -flto=auto
-override LDFLAGS += -flto=auto
+override CFLAGS  += -flto -flto-partition=one
+override LDFLAGS += -flto -flto-partition=one
 endif
 endif
 
