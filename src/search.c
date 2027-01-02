@@ -103,20 +103,21 @@ static const HistConf H_TACT  = {104, 328, 1248, 29, 394, 1122};
 typedef int16_t PieceTo[12][64];
 
 typedef struct {
-    Move     move, excluded, killer;
-    int      piece;            /* moved piece (colour*6+type), -1 for null */
-    int      to;
-    PieceTo *cont;             /* continuation entry of the move made here */
-    int      static_eval, eval;
-    int      reduction;        /* 1024ths of a ply */
-    int      dext;             /* double extensions on the path */
-    int      ply;
-    int      plies_from_null;
-    int      cutoffs;          /* fail-highs among this ply's siblings so far */
-    int      critical_ply;     /* start of the current first-choice chain */
-    bool     ttpv, tactical;
     Bitboard threats, threat_pawn, threat_minor, threat_rook;
+    PieceTo *cont;             /* continuation entry of the move made here */
+    Move     move, excluded, killer;
+    int16_t  static_eval, eval;
+    int16_t  reduction;        /* 1024ths of a ply */
+    int16_t  ply;
+    int16_t  plies_from_null;
+    int16_t  critical_ply;     /* start of the current first-choice chain */
+    int8_t   piece;            /* moved piece (colour*6+type), -1 for null */
+    uint8_t  to;
+    uint8_t  dext;             /* double extensions on the path */
+    uint8_t  cutoffs;          /* fail-highs among this ply's siblings so far */
+    bool     ttpv, tactical;
 } Stack;
+_Static_assert(sizeof(Stack) == 64, "Stack must fit in one cache line");
 
 typedef struct {
     Board    board;
@@ -129,7 +130,7 @@ typedef struct {
     int      best_pv_len;
     Move     pv[MAX_PLY + 2][MAX_PLY + 2];
     int      pv_len[MAX_PLY + 2];
-    Stack    stack[MAX_PLY + STACK_OFFSET + 4];
+    _Alignas(64) Stack stack[MAX_PLY + STACK_OFFSET + 4];
     uint64_t keys[KEY_HISTORY + MAX_PLY + 8];
     int      key_root;
     int      optimism[2];
