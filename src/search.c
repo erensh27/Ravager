@@ -21,7 +21,7 @@
  * deeper/shallower re-searches. Quiescence uses stand-pat, SEE ordering and
  * futility pruning, and searches all evasions when in check. */
 
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "bitboard.h"
 #include "tt.h"
@@ -31,6 +31,12 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
@@ -315,6 +321,60 @@ static bool searchmoves_allows(const SearchLimits *lim, Move m) {
     return false;
 }
 
+#if defined(__AVX512VL__) && defined(__AVX512F__)
+static inline Bitboard kogge_stone_256(Bitboard sliders, Bitboard occ, __m256i sh1, __m256i sh2, __m256i sh4, __m256i mask) {
+    __m256i g = _mm256_set1_epi64x((long long)sliders);
+    __m256i p = _mm256_and_si256(_mm256_set1_epi64x((long long)~occ), mask);
+    g = _mm256_or_si256(g, _mm256_and_si256(_mm256_rolv_epi64(g, sh1), p));
+    p = _mm256_and_si256(p, _mm256_rolv_epi64(p, sh1));
+    g = _mm256_or_si256(g, _mm256_and_si256(_mm256_rolv_epi64(g, sh2), p));
+    p = _mm256_and_si256(p, _mm256_rolv_epi64(p, sh2));
+    g = _mm256_or_si256(g, _mm256_and_si256(_mm256_rolv_epi64(g, sh4), p));
+    __m256i a = _mm256_and_si256(_mm256_rolv_epi64(g, sh1), mask);
+    __m128i lo = _mm_or_si128(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+    return (Bitboard)_mm_cvtsi128_si64(lo) | (Bitboard)_mm_extract_epi64(lo, 1);
+}
+static inline Bitboard bishop_attacks_sw(Bitboard b, Bitboard occ) {
+    const __m256i m = _mm256_set_epi64x((long long)~(FILE_H | RANK_8), (long long)~(FILE_A | RANK_8),
+                                        (long long)~(FILE_A | RANK_1), (long long)~(FILE_H | RANK_1));
+    return kogge_stone_256(b, occ, _mm256_set_epi64x(55, 57, 9, 7),
+                           _mm256_set_epi64x(46, 50, 18, 14), _mm256_set_epi64x(28, 36, 36, 28), m);
+}
+static inline Bitboard rook_attacks_sw(Bitboard r, Bitboard occ) {
+    const __m256i m = _mm256_set_epi64x((long long)~RANK_8, (long long)~FILE_H,
+                                        (long long)~RANK_1, (long long)~FILE_A);
+    return kogge_stone_256(r, occ, _mm256_set_epi64x(56, 63, 8, 1),
+                           _mm256_set_epi64x(48, 62, 16, 2), _mm256_set_epi64x(32, 60, 32, 4), m);
+}
+#elif defined(__AVX2__)
+static inline __m256i shift_4dir(__m256i v, __m256i sh) {
+    return _mm256_blend_epi32(_mm256_sllv_epi64(v, sh), _mm256_srlv_epi64(v, sh), 0xF0);
+}
+static inline Bitboard kogge_stone_256(Bitboard sliders, Bitboard occ, __m256i sh1, __m256i sh2, __m256i sh4, __m256i mask) {
+    __m256i g = _mm256_set1_epi64x((long long)sliders);
+    __m256i p = _mm256_and_si256(_mm256_set1_epi64x((long long)~occ), mask);
+    g = _mm256_or_si256(g, _mm256_and_si256(shift_4dir(g, sh1), p));
+    p = _mm256_and_si256(p, shift_4dir(p, sh1));
+    g = _mm256_or_si256(g, _mm256_and_si256(shift_4dir(g, sh2), p));
+    p = _mm256_and_si256(p, shift_4dir(p, sh2));
+    g = _mm256_or_si256(g, _mm256_and_si256(shift_4dir(g, sh4), p));
+    __m256i a = _mm256_and_si256(shift_4dir(g, sh1), mask);
+    __m128i lo = _mm_or_si128(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+    return (Bitboard)_mm_cvtsi128_si64(lo) | (Bitboard)_mm_extract_epi64(lo, 1);
+}
+static inline Bitboard bishop_attacks_sw(Bitboard b, Bitboard occ) {
+    const __m256i m = _mm256_set_epi64x((long long)NOT_FILE_H, (long long)NOT_FILE_A,
+                                        (long long)NOT_FILE_A, (long long)NOT_FILE_H);
+    return kogge_stone_256(b, occ, _mm256_set_epi64x(9, 7, 9, 7),
+                           _mm256_set_epi64x(18, 14, 18, 14), _mm256_set_epi64x(36, 28, 36, 28), m);
+}
+static inline Bitboard rook_attacks_sw(Bitboard r, Bitboard occ) {
+    const __m256i m = _mm256_set_epi64x(-1LL, (long long)NOT_FILE_H, -1LL, (long long)NOT_FILE_A);
+    return kogge_stone_256(r, occ, _mm256_set_epi64x(8, 1, 8, 1),
+                           _mm256_set_epi64x(16, 2, 16, 2), _mm256_set_epi64x(32, 4, 32, 4), m);
+}
+#endif
+
 /* Squares attacked by the opponent, split by attacker class. */
 static void compute_threats(const Board *b, Stack *ss) {
     int them = b->side ^ 1;
@@ -322,12 +382,27 @@ static void compute_threats(const Board *b, Stack *ss) {
     att = them == WHITE ? (((p & NOT_FILE_A) << 7) | ((p & NOT_FILE_H) << 9))
                         : (((p & NOT_FILE_A) >> 9) | ((p & NOT_FILE_H) >> 7));
     ss->threat_pawn = att;
-    for (Bitboard n = b->pieces[them][KNIGHT]; n; n &= n - 1) att |= knight_attack_table[lsb(n)];
+    Bitboard kn = b->pieces[them][KNIGHT];
+    att |= ((kn & ~(FILE_A | FILE_B)) << 6)  | ((kn & ~(FILE_G | FILE_H)) << 10)
+         | ((kn & ~FILE_A) << 15)            | ((kn & ~FILE_H) << 17)
+         | ((kn & ~(FILE_G | FILE_H)) >> 6)  | ((kn & ~(FILE_A | FILE_B)) >> 10)
+         | ((kn & ~FILE_H) >> 15)            | ((kn & ~FILE_A) >> 17);
+#if defined(__AVX2__) || (defined(__AVX512VL__) && defined(__AVX512F__))
+    Bitboard bi = b->pieces[them][BISHOP];
+    if (bi) att |= bishop_attacks_sw(bi, occ);
+    ss->threat_minor = att;
+    Bitboard rk = b->pieces[them][ROOK];
+    if (rk) att |= rook_attacks_sw(rk, occ);
+    ss->threat_rook = att;
+    Bitboard qn = b->pieces[them][QUEEN];
+    if (qn) att |= bishop_attacks_sw(qn, occ) | rook_attacks_sw(qn, occ);
+#else
     for (Bitboard n = b->pieces[them][BISHOP]; n; n &= n - 1) att |= bishop_attacks(lsb(n), occ);
     ss->threat_minor = att;
     for (Bitboard n = b->pieces[them][ROOK]; n; n &= n - 1) att |= rook_attacks(lsb(n), occ);
     ss->threat_rook = att;
     for (Bitboard n = b->pieces[them][QUEEN]; n; n &= n - 1) att |= queen_attacks(lsb(n), occ);
+#endif
     att |= king_attack_table[lsb(b->pieces[them][KING])];
     ss->threats = att;
 }
@@ -460,7 +535,7 @@ static inline int queen_context(const Board *b) {
     return (b->pieces[WHITE][QUEEN] | b->pieces[BLACK][QUEEN]) != 0;
 }
 static inline int16_t *corr_slot(int16_t table[][2], uint64_t key, int side) {
-    return &table[key % CORR_SIZE][side];
+    return &table[key & (CORR_SIZE - 1)][side];
 }
 static inline uint64_t cont_corr_key(const Stack *ss, int back) {
     const Stack *a = ss - 1, *c = ss - back;
@@ -470,22 +545,24 @@ static inline uint64_t cont_corr_key(const Stack *ss, int back) {
 static int correction(const ThreadData *t, const Stack *ss) {
     const Board *b = &t->board;
     int us = b->side;
-    int64_t adj = 0;
-    adj += (int64_t)CORR_PAWN_W * corr_sign(b->pawn_key) *
-           t->corr_pawn[queen_context(b)][b->pawn_key % CORR_SIZE][us];
-    adj += (int64_t)CORR_MINOR_W * corr_sign(b->minor_key) * t->corr_minor[b->minor_key % CORR_SIZE][us];
+    int32_t adj = 0;
+    adj += CORR_PAWN_W * corr_sign(b->pawn_key) *
+           t->corr_pawn[queen_context(b)][b->pawn_key & (CORR_SIZE - 1)][us];
+    adj += CORR_MINOR_W * corr_sign(b->minor_key) * t->corr_minor[b->minor_key & (CORR_SIZE - 1)][us];
     for (int c = 0; c < 2; c++)
-        adj += (int64_t)CORR_NONPAWN_W * corr_sign(b->nonpawn_key[c]) *
-               t->corr_nonpawn[c][b->nonpawn_key[c] % CORR_SIZE][us];
+        adj += CORR_NONPAWN_W * corr_sign(b->nonpawn_key[c]) *
+               t->corr_nonpawn[c][b->nonpawn_key[c] & (CORR_SIZE - 1)][us];
     if (ss->ply > 2) {
         uint64_t k = cont_corr_key(ss, 2);
-        adj += (int64_t)CORR_CONT_W * corr_sign(k) * t->corr_cont[k % CORR_SIZE][us];
+        adj += CORR_CONT_W * corr_sign(k) * t->corr_cont[k & (CORR_SIZE - 1)][us];
     }
     if (ss->ply > 4) {
         uint64_t k = cont_corr_key(ss, 4);
-        adj += (int64_t)CORR_CONT_W * corr_sign(k) * t->corr_cont[k % CORR_SIZE][us];
+        adj += CORR_CONT_W * corr_sign(k) * t->corr_cont[k & (CORR_SIZE - 1)][us];
     }
-    return (int)(adj * 12 / 0x40000);
+    /* Exact signed division toward zero by 0x40000 (1 << 18). */
+    int32_t v = adj * 12;
+    return (v + ((v >> 31) & ((1 << 18) - 1))) >> 18;
 }
 
 /* Exact integer equivalent of (int)((1.0f + log2f(complexity + 1.0f) / 10.0f) * 8.0f). */
@@ -582,8 +659,8 @@ typedef struct {
     int   idx;
     Stage stage;
     Move  tt_move, killer;
-    bool  skip_quiets;
-    bool  noisy_only, in_check, history_see;
+    bool  skip_quiets, quiets_compacted;
+    bool  noisy_only, in_check, history_see, threats_ready;
     int   see_threshold;
 } Picker;
 
@@ -594,10 +671,12 @@ static void picker_init(Picker *p, const Board *b, Move tt_move, Move killer, in
     p->tt_move = tt_move;
     p->killer = killer;
     p->skip_quiets = false;
+    p->quiets_compacted = false;
     p->in_check = b->checkers != 0;
     p->noisy_only = noisy_only && !p->in_check;
     p->see_threshold = see_threshold;
     p->history_see = false;
+    p->threats_ready = true;
 }
 
 static void score_noisy(const ThreadData *t, const Stack *ss, MoveList *ml, int start) {
@@ -616,6 +695,7 @@ static void score_noisy(const ThreadData *t, const Stack *ss, MoveList *ml, int 
 }
 
 static void score_quiets(const ThreadData *t, const Stack *ss, MoveList *ml, int start) {
+    if (start >= ml->count) return;
     const Board *b = &t->board;
     int us = b->side, them = us ^ 1;
     const PieceTo *c1 = (ss - 1)->cont, *c2 = (ss - 2)->cont;
@@ -764,17 +844,27 @@ static int picker_select(Picker *p, const ThreadData *t, const Stack *ss) {
     return -1;
 }
 
-static Move picker_next(Picker *p, ThreadData *t, const Stack *ss) {
+static Move picker_next(Picker *p, ThreadData *t, Stack *ss) {
     Board *b = &t->board;
     for (;;) switch (p->stage) {
     case ST_TT:
         p->stage = p->in_check ? ST_GEN_EVASIONS : ST_GEN_NOISY;
-        if (p->tt_move != NO_MOVE && (!p->noisy_only ||
-            (move_is_noisy(b, p->tt_move) && see_ge(b, p->tt_move, picker_see_threshold(p, t, ss, p->tt_move)))))
-            return p->tt_move;
+        if (p->tt_move != NO_MOVE) {
+            if (!p->noisy_only) return p->tt_move;
+            if (move_is_noisy(b, p->tt_move)) {
+                if (!p->threats_ready) { compute_threats(b, ss); p->threats_ready = true; }
+                if (see_ge(b, p->tt_move, picker_see_threshold(p, t, ss, p->tt_move)))
+                    return p->tt_move;
+            }
+        }
         break;
     case ST_GEN_NOISY:
         generate_captures(b, &p->list);
+        if (p->list.count == 0) {
+            p->stage = p->noisy_only ? ST_DONE : ST_KILLER;
+            break;
+        }
+        if (!p->threats_ready) { compute_threats(b, ss); p->threats_ready = true; }
         score_noisy(t, ss, &p->list, 0);
         p->stage = ST_GOOD_NOISY;
         break;
@@ -803,15 +893,28 @@ static Move picker_next(Picker *p, ThreadData *t, const Stack *ss) {
         }
         break;
     case ST_REMAINING: {
+        if (p->skip_quiets && !p->quiets_compacted) {
+            /* Drop remaining quiets in one pass so picker_select never rescans them. */
+            int out = p->idx;
+            for (int k = p->idx; k < p->list.count; k++) {
+                Move m = p->list.moves[k];
+                if (move_is_noisy(b, m)) {
+                    p->list.moves[out] = m;
+                    p->list.scores[out++] = p->list.scores[k];
+                }
+            }
+            p->list.count = out;
+            p->quiets_compacted = true;
+        }
         int i = picker_select(p, t, ss);
         if (i < 0) { p->stage = ST_DONE; return NO_MOVE; }
         p->idx++;
         Move m = p->list.moves[i];
-        if (p->skip_quiets && !move_is_noisy(b, m)) continue;
         if (m == p->tt_move || m == p->killer) continue;
         return m;
     }
     case ST_GEN_EVASIONS:
+        if (!p->threats_ready) { compute_threats(b, ss); p->threats_ready = true; }
         generate_evasions(b, &p->list);
         for (int i = 0; i < p->list.count; i++) {
             Move m = p->list.moves[i];
@@ -851,10 +954,18 @@ static inline void do_move(ThreadData *t, Stack *ss, Move m, bool tactical) {
     nnue_push_move(b, m);
     make_move(b, m);
     int child_side = b->side;
-    __builtin_prefetch(&t->corr_pawn[queen_context(b)][b->pawn_key % CORR_SIZE][child_side], 0, 1);
-    __builtin_prefetch(&t->corr_minor[b->minor_key % CORR_SIZE][child_side], 0, 1);
-    __builtin_prefetch(&t->corr_nonpawn[0][b->nonpawn_key[0] % CORR_SIZE][child_side], 0, 1);
-    __builtin_prefetch(&t->corr_nonpawn[1][b->nonpawn_key[1] % CORR_SIZE][child_side], 0, 1);
+    __builtin_prefetch(&t->corr_pawn[queen_context(b)][b->pawn_key & (CORR_SIZE - 1)][child_side], 0, 1);
+    __builtin_prefetch(&t->corr_minor[b->minor_key & (CORR_SIZE - 1)][child_side], 0, 1);
+    __builtin_prefetch(&t->corr_nonpawn[0][b->nonpawn_key[0] & (CORR_SIZE - 1)][child_side], 0, 1);
+    __builtin_prefetch(&t->corr_nonpawn[1][b->nonpawn_key[1] & (CORR_SIZE - 1)][child_side], 0, 1);
+    if (ss->ply + 1 > 2) {
+        uint64_t k = cont_corr_key(ss + 1, 2);
+        __builtin_prefetch(&t->corr_cont[k & (CORR_SIZE - 1)][child_side], 0, 1);
+    }
+    if (ss->ply + 1 > 4) {
+        uint64_t k = cont_corr_key(ss + 1, 4);
+        __builtin_prefetch(&t->corr_cont[k & (CORR_SIZE - 1)][child_side], 0, 1);
+    }
     t->keys[t->key_root + ss->ply + 1] = b->hash;
     (ss + 1)->plies_from_null = ss->plies_from_null + 1;
     (ss + 1)->critical_ply = ss->critical_ply;
@@ -950,7 +1061,6 @@ static int qsearch(ThreadData *t, Stack *ss, int alpha, int beta, bool pv_node) 
         }
         if (stand_pat > alpha) alpha = stand_pat;
     }
-    compute_threats(b, ss);
 
     int best_score = stand_pat, moves_made = 0;
     Move best_move = NO_MOVE;
@@ -958,6 +1068,7 @@ static int qsearch(ThreadData *t, Stack *ss, int alpha, int beta, bool pv_node) 
     Picker p;
     picker_init(&p, b, tt_move, NO_MOVE, QS_SEE_BOUND, true);
     p.history_see = true;
+    p.threats_ready = false;
     Move m;
     while ((m = picker_next(&p, t, ss)) != NO_MOVE) {
         if (!move_is_legal(b, m)) continue;
@@ -1074,7 +1185,9 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
     /* Tablebases. */
     int syzygy_min = -MATE_SCORE, syzygy_max = MATE_SCORE, wdl;
     if (!root && excluded == NO_MOVE && syzygy_probe_wdl(b, &wdl)) {
-        atomic_fetch_add_explicit(&t->tbhits, 1, memory_order_relaxed);
+        atomic_store_explicit(&t->tbhits,
+                              atomic_load_explicit(&t->tbhits, memory_order_relaxed) + 1,
+                              memory_order_relaxed);
         int tb_score = wdl > 0 ? TB_WIN_SCORE - ply : wdl < 0 ? -TB_WIN_SCORE + ply : draw_score(t);
         int tb_bound = wdl > 0 ? BOUND_LOWER : wdl < 0 ? BOUND_UPPER : BOUND_EXACT;
         if (tb_bound == BOUND_EXACT || (tb_bound == BOUND_LOWER && tb_score >= beta) ||
@@ -1176,14 +1289,18 @@ static int negamax(ThreadData *t, Stack *ss, int alpha, int beta, int depth, boo
             ss->reduction = 0;
             do_null(t, ss);
             (ss + 1)->ply = ply + 1;
-            int null_score = -negamax(t, ss + 1, -beta, -beta + 1, nm_depth, false, false);
+            int null_score = nm_depth <= 0
+                ? -qsearch(t, ss + 1, -beta, -beta + 1, false)
+                : -negamax(t, ss + 1, -beta, -beta + 1, nm_depth, false, false);
             unmake_null_move(b);
             if (stopped()) return 0;
             if (null_score >= beta) {
                 if (depth < 12 && !is_decisive(beta))
                     return is_decisive(null_score) ? beta : null_score;
                 t->nmp_banned[b->side] = true;
-                int verify = negamax(t, ss, beta - 1, beta, nm_depth, false, false);
+                int verify = nm_depth <= 0
+                    ? qsearch(t, ss, beta - 1, beta, false)
+                    : negamax(t, ss, beta - 1, beta, nm_depth, false, false);
                 t->nmp_banned[b->side] = false;
                 if (verify >= beta) return verify;
             } else if (!is_decisive(beta) && !is_decisive(null_score) &&
@@ -1872,13 +1989,25 @@ void search_set_threads(int n) {
     thread_count = 0;
     if (!threads) { fprintf(stderr, "thread allocation failed\n"); exit(1); }
     for (int i = 0; i < n; i++) {
+#ifdef __linux__
+        const size_t hp_align = 2u * 1024u * 1024u;
+        size_t alloc_sz = (sizeof(ThreadData) + hp_align - 1) & ~(hp_align - 1);
+        ThreadData *t = rv_aligned_alloc(hp_align, alloc_sz);
+#else
         ThreadData *t = rv_aligned_alloc(64, sizeof(ThreadData));
+#endif
         if (!t) {
             if (i == 0) { fprintf(stderr, "thread allocation failed\n"); exit(1); }
             fprintf(stderr, "info string only %d threads could be allocated\n", i);
             break;
         }
+#ifdef __linux__
+        madvise(t, alloc_sz, MADV_HUGEPAGE);
+#endif
         memset(t, 0, sizeof *t);
+#ifdef __linux__
+        madvise(t, alloc_sz, MADV_COLLAPSE);
+#endif
         t->id = i;
         threads[i] = t;
         thread_count++;

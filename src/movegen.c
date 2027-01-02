@@ -386,9 +386,11 @@ void generate_quiets_into(const Board *b, MoveList *ml) {
     int king_sq = lsb(b->pieces[side][KING]);
     Bitboard km = king_attack_table[king_sq] & empty;
     while (km) *cur++ = encode_move(king_sq, lsb_pop(&km), FLAG_NORMAL, 0);
-    ml->count = (int)(cur - ml->moves);
-    gen_castling(b, ml);
-    cur = ml->moves + ml->count;
+    if (b->castling_rights && !b->checkers) {
+        ml->count = (int)(cur - ml->moves);
+        gen_castling(b, ml);
+        cur = ml->moves + ml->count;
+    }
 
     Bitboard pawns = b->pieces[side][PAWN] & ~((side == WHITE) ? RANK_7 : RANK_2);
     Bitboard one = ((side == WHITE) ? (pawns << 8) : (pawns >> 8)) & empty;
